@@ -1,0 +1,29 @@
+<mujoco>
+    <!-- Modified by rotate_any_things from the OpenAI Gym ShadowHand model (Apache-2.0); see NOTICE. -->
+
+    <body name="robot0:ffknuckle" pos="0.033 0 0.095">
+        <inertial pos="0 0 0" quat="0.52 0.854 0.006 -0.003" mass="0.008" diaginertia="1e-05 1e-05 1e-05"/>
+        <joint name="robot0:FFJ3" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.349 0.349" user="1103"/>
+        <geom class="robot0:D_Vizual" name="robot0:V_ffknuckle" mesh="robot0:knuckle"/>
+        <body name="robot0:ffproximal" pos="0 0 0">
+            <inertial pos="0 0 0.023" quat="0.707 -0.004 0.004 0.707" mass="0.014" diaginertia="1e-05 1e-05 1e-05"/>
+            <joint name="robot0:FFJ2" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.571" user="1102"/>
+            <geom class="robot0:D_Vizual" name="robot0:V_ffproximal" mesh="robot0:F3"/>
+            <geom class="robot0:DC_Hand" name="robot0:C_ffproximal" type="capsule" pos="0 0 0.0225" size="0.01 0.0225"/>
+            <body name="robot0:ffmiddle" pos="0 0 0.045">
+                <inertial pos="0 0 0.011" quat="0.707 0 0 0.707" mass="0.012" diaginertia="1e-05 1e-05 1e-05"/>
+                <joint name="robot0:FFJ1" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.571" user="1101"/>
+                <geom class="robot0:D_Vizual" name="robot0:V_ffmiddle" mesh="robot0:F2"/>
+                <geom class="robot0:DC_Hand" name="robot0:C_ffmiddle" type="capsule" pos="0 0 0.0125" size="0.00805 0.0125"/>
+                <body name="robot0:ffdistal" pos="0 0 0.025">
+                    <inertial pos="0 0 0.015" quat="0.707 -0.003 0.003 0.707" mass="0.01" diaginertia="1e-05 1e-05 1e-05"/>
+                    <joint name="robot0:FFJ0" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.571" user="1100"/>
+                    <geom class="robot0:D_Vizual" name="robot0:V_ffdistal" pos="0 0 0.001" mesh="robot0:F1"/>
+                    <geom class="robot0:DC_Hand" name="robot0:C_ffdistal" type="capsule" pos="0 0 0.012" size="0.00705 0.012" condim="4"/>
+                    <site name="robot0:S_fftip" pos="0 0 0.026" group="3"/>
+                    <site class="robot0:D_Touch" name="robot0:Tch_fftip"/>
+                </body>
+            </body>
+        </body>
+    </body>
+</mujoco>

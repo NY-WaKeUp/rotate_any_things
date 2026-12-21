@@ -1,0 +1,28 @@
+<mujoco>
+    <!-- Modified by rotate_any_things from the OpenAI Gym ShadowHand model (Apache-2.0); see NOTICE. -->
+<body name="robot0:thproximal" pos="0 0 0">
+                          <inertial pos="0 0 0.017" quat="0.982 0 0.001 0.191" mass="0.016" diaginertia="1e-05 1e-05 1e-05" />
+                          <joint name="robot0:THJ3" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.222" user="1120" />
+                          <geom class="robot0:D_Vizual" name="robot0:V_thproximal" mesh="robot0:TH3_z" />
+                          <geom class="robot0:DC_Hand" name="robot0:C_thproximal" type="capsule" pos="0 0 0.019" size="0.013 0.019" rgba="0.4 0.5 0.6 0.1" />
+                          <body name="robot0:thhub" pos="0 0 0.038">
+                              <inertial pos="0 0 0" mass="0.002" diaginertia="1e-05 1e-05 1e-05" />
+                              <joint name="robot0:THJ2" type="hinge" pos="0 0 0" axis="1 0 0" range="-0.209 0.209" user="1119" />
+                              <geom name="robot0:V_thhub" type="box" group="1" pos="0 0 0" size="0.001 0.001 0.001" />
+                              <body name="robot0:thmiddle" pos="0 0 0">
+                                  <inertial pos="0 0 0.016" quat="1 -0.001 -0.007 0.003" mass="0.016" diaginertia="1e-05 1e-05 1e-05" />
+                                  <joint name="robot0:THJ1" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.524 0.524" user="1118" />
+                                  <geom class="robot0:D_Vizual" name="robot0:V_thmiddle" mesh="robot0:TH2_z" />
+                                  <geom class="robot0:DC_Hand" name="robot0:C_thmiddle" type="capsule" pos="0 0 0.016" size="0.011 0.016" />
+                                  <body name="robot0:thdistal" pos="0 0 0.032">
+                                      <inertial pos="0 0 0.016" quat="0.999 -0.005 -0.047 0.005" mass="0.016" diaginertia="1e-05 1e-05 1e-05" />
+                                      <joint name="robot0:THJ0" type="hinge" pos="0 0 0" axis="0 1 0" range="-1.571 0" user="1117" />
+                                      <geom class="robot0:D_Vizual" name="robot0:V_thdistal" mesh="robot0:TH1_z" />
+                                      <geom class="robot0:DC_Hand" name="robot0:C_thdistal" type="capsule" pos="0 0 0.013" size="0.00918 0.013" condim="4" />
+                                      <site name="robot0:S_thtip" pos="0 0 0.0275" group="3" />
+                                      <site class="robot0:D_Touch" name="robot0:Tch_thtip" size="0.005 0.011 0.016" pos="-0.005 0 0.02" />
+                                  </body>
+                              </body>
+                          </body>
+                      </body>
+                  </mujoco>

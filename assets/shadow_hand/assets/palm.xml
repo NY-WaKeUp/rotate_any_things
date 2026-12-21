@@ -1,0 +1,163 @@
+<mujoco>
+    <!-- Modified by rotate_any_things from the OpenAI Gym ShadowHand model (Apache-2.0); see NOTICE. -->
+
+    <body name="robot0:hand mount" pos="1 1.25 0.15" euler="1.5708 0 3.14159">
+        <inertial mass="0.1" pos="0 0 0" diaginertia="0.001 0.001 0.001" />
+        <body childclass="robot0:asset_class" name="robot0:forearm" pos="0 0.01 0" euler="0 0 0">
+            <inertial pos="0.001 -0.002 0.29" quat="0.982 -0.016 0 -0.188" mass="4" diaginertia="0.01 0.01 0.0075" />
+            <geom class="robot0:D_Vizual" pos="0 0.01 0.04" name="robot0:V_forearm" mesh="robot0:forearm" euler="0 0 1.57" />
+            <geom class="robot0:DC_Hand" name="robot0:C_forearm" type="mesh" mesh="robot0:forearm_cvx" pos="0 0.01 0.04" euler="0 0 1.57" rgba="0.4 0.5 0.6 0.7" />
+            <body name="robot0:wrist" pos="0 0 0.256">
+                <inertial pos="0.003 0 0.016" quat="0.504 0.496 0.495 0.504" mass="0.3" diaginertia="0.001 0.001 0.001" />
+                <joint name="robot0:WRJ1" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.489 0.14" damping="0.5" armature="0.005" user="1123" />
+                <geom class="robot0:D_Vizual" name="robot0:V_wrist" mesh="robot0:wrist" />
+                <geom class="robot0:DC_Hand" name="robot0:C_wrist" type="capsule" pos="0 0 0" quat="0.707 0.707 0 0" size="0.015 0.01" rgba="0.4 0.5 0.6 0.1" />
+                <body name="robot0:palm" pos="0 0 0.034">
+                    <inertial pos="0.006 0 0.036" quat="0.716 0.044 0.075 0.693" mass="0.3" diaginertia="0.001 0.001 0.001" />
+                    <joint name="robot0:WRJ0" type="hinge" pos="0 0 0" axis="1 0 0" range="-0.698 0.489" damping="0.5" armature="0.005" user="1122" />
+                    <geom class="robot0:D_Vizual" name="robot0:V_palm" mesh="robot0:palm" />
+                    <geom class="robot0:DC_Hand" name="robot0:C_palm0" type="box" pos="0.011 0 0.038" size="0.032 0.0111 0.049" rgba="0.4 0.5 0.6 0.1" />
+                    <geom class="robot0:DC_Hand" name="robot0:C_palm1" type="box" pos="-0.032 0 0.014" size="0.011 0.0111 0.025" rgba="0.4 0.5 0.6 0.1" />
+
+                    
+                    <include file="finger1.xml" />
+                    <include file="finger2.xml" />
+                    <include file="finger3.xml" />
+                    <include file="finger4.xml" />
+                    <include file="finger_thumb.xml" />
+                    
+                    <body name="flex_palm_5x5_region" pos="-0.003000 -0.011100 0.065000" quat="0.707000 -0.707000 0.000000 0.000000">
+
+                        
+
+                        <body name="flex_palm_5x5_point_0_0" pos="-0.007773 -0.007800 0.000100" euler="1.571005 -0.000031 -0.000031">
+                            <geom name="flex_palm_5x5_point_0_0_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_0_0_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_0_1" pos="-0.003900 -0.007800 0.000100" euler="1.570604 0.000333 0.000333">
+                            <geom name="flex_palm_5x5_point_0_1_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_0_1_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_0_2" pos="0.000000 -0.007800 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_0_2_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_0_2_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_0_3" pos="0.003900 -0.007800 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_0_3_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_0_3_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_0_4" pos="0.007595 -0.008084 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_0_4_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_0_4_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_1_0" pos="-0.007773 -0.003900 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_1_0_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_1_0_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_1_1" pos="-0.003900 -0.003900 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_1_1_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_1_1_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_1_2" pos="-0.000000 -0.003900 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_1_2_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_1_2_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_1_3" pos="0.003689 -0.004069 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_1_3_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_1_3_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_1_4" pos="0.007325 -0.004230 0.000100" euler="1.570379 -0.000045 -0.000045">
+                            <geom name="flex_palm_5x5_point_1_4_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_1_4_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_2_0" pos="-0.007772 -0.000000 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_2_0_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_2_0_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_2_1" pos="-0.003900 -0.000000 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_2_1_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_2_1_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_2_2" pos="-0.000119 -0.000095 0.000100" euler="1.570794 -0.000011 -0.000011">
+                            <geom name="flex_palm_5x5_point_2_2_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_2_2_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_2_3" pos="0.003469 -0.000255 0.000100" euler="1.570794 -0.000011 -0.000011">
+                            <geom name="flex_palm_5x5_point_2_3_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_2_3_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_2_4" pos="0.007134 -0.000464 0.000100" euler="1.570794 -0.000011 -0.000011">
+                            <geom name="flex_palm_5x5_point_2_4_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_2_4_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_3_0" pos="-0.007772 0.003900 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_3_0_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_3_0_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_3_1" pos="-0.003969 0.003843 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_3_1_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_3_1_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_3_2" pos="-0.000307 0.003610 0.000100" euler="1.570794 -0.000011 -0.000011">
+                            <geom name="flex_palm_5x5_point_3_2_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_3_2_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_3_3" pos="0.003352 0.003463 0.000100" euler="1.570794 -0.000011 -0.000011">
+                            <geom name="flex_palm_5x5_point_3_3_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_3_3_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_3_4" pos="0.007649 0.003847 0.000100" euler="1.570787 -0.000015 -0.000015">
+                            <geom name="flex_palm_5x5_point_3_4_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_3_4_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_4_0" pos="-0.007868 0.007849 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_4_0_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_4_0_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_4_1" pos="-0.004167 0.007554 0.000100" euler="1.570796 0.000000 0.000000">
+                            <geom name="flex_palm_5x5_point_4_1_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_4_1_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_4_2" pos="-0.000586 0.007156 0.000100" euler="1.570953 -0.000009 -0.000009">
+                            <geom name="flex_palm_5x5_point_4_2_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_4_2_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_4_3" pos="0.003698 0.007478 0.000100" euler="1.570953 -0.000009 -0.000009">
+                            <geom name="flex_palm_5x5_point_4_3_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_4_3_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+
+                        <body name="flex_palm_5x5_point_4_4" pos="0.007544 0.007559 0.000100" euler="1.570953 -0.000009 -0.000009">
+                            <geom name="flex_palm_5x5_point_4_4_geom" class="robot0:Tactile" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000150" />
+                            <geom name="flex_palm_5x5_point_4_4_geom_collision" class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3" rgba="1.0 0.0 0.0 1" pos="0 0 0.000080" />
+                        </body>
+                    </body>
+                </body>
+            </body>
+
+        </body>
+    </body>
+</mujoco>

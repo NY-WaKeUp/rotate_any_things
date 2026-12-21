@@ -1,0 +1,88 @@
+<mujoco>
+    <!-- Modified by rotate_any_things from the OpenAI Gym ShadowHand model (Apache-2.0); see NOTICE. -->
+
+    <body name="robot0:lfmetacarpal" pos="-0.017 0 0.044">
+        <inertial pos="-0.014 0.001 0.014" quat="0.709 -0.092 -0.063 0.696" mass="0.075"
+            diaginertia="1e-05 1e-05 1e-05" />
+        <joint name="robot0:LFJ4" type="hinge" pos="0 0 0" axis="0.571 0 0.821" range="0 0.785"
+            user="1116" />
+        <geom class="robot0:D_Vizual" name="robot0:V_lfmetacarpal" pos="-0.016 0 -0.023"
+            mesh="robot0:lfmetacarpal" />
+        <geom class="robot0:DC_Hand" name="robot0:C_lfmetacarpal" type="box" pos="-0.0165 0 0.01"
+            size="0.0095 0.0111 0.025" rgba="0.4 0.5 0.6 0.2" />
+
+        <!-- 2x2 tactile region on lfmetacarpal -->
+        <body name="flex_lfmetacarpal_region" pos="-0.0165 0.0000 0.0100"
+            quat="0.707000 0.000000 0.000000 0.707000">
+            <body name="flex_lfmetacarpal_point_0_0" pos="-0.0020 -0.0020 0.0001"
+                euler="1.570796 0.000000 0.000000">
+                <geom name="flex_lfmetacarpal_point_0_0_geom" class="robot0:Tactile"
+                    mesh="robot0:TactilePad" friction="0.3" rgba="1 0 0 1" pos="0 0 0.000150" />
+                <geom name="flex_lfmetacarpal_point_0_0_geom_collision"
+                    class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3"
+                    pos="0 0 0.000080" />
+            </body>
+            <body name="flex_lfmetacarpal_point_0_1" pos="0.0020 -0.0020 0.0001"
+                euler="1.570796 0.000000 0.000000">
+                <geom name="flex_lfmetacarpal_point_0_1_geom" class="robot0:Tactile"
+                    mesh="robot0:TactilePad" friction="0.3" rgba="1 0 0 1" pos="0 0 0.000150" />
+                <geom name="flex_lfmetacarpal_point_0_1_geom_collision"
+                    class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3"
+                    pos="0 0 0.000080" />
+            </body>
+            <body name="flex_lfmetacarpal_point_1_0" pos="-0.0020 0.0020 0.0001"
+                euler="1.570796 0.000000 0.000000">
+                <geom name="flex_lfmetacarpal_point_1_0_geom" class="robot0:Tactile"
+                    mesh="robot0:TactilePad" friction="0.3" rgba="1 0 0 1" pos="0 0 0.000150" />
+                <geom name="flex_lfmetacarpal_point_1_0_geom_collision"
+                    class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3"
+                    pos="0 0 0.000080" />
+            </body>
+            <body name="flex_lfmetacarpal_point_1_1" pos="0.0020 0.0020 0.0001"
+                euler="1.570796 0.000000 0.000000">
+                <geom name="flex_lfmetacarpal_point_1_1_geom" class="robot0:Tactile"
+                    mesh="robot0:TactilePad" friction="0.3" rgba="1 0 0 1" pos="0 0 0.000150" />
+                <geom name="flex_lfmetacarpal_point_1_1_geom_collision"
+                    class="robot0:TactileCollision" mesh="robot0:TactilePad" friction="0.3"
+                    pos="0 0 0.000080" />
+            </body>
+        </body>
+
+        <!-- full little finger chain under lfmetacarpal -->
+        <body name="robot0:lfknuckle" pos="-0.017 0 0.044">
+            <inertial pos="0 0 0" quat="0.52 0.854 0.006 -0.003" mass="0.008"
+                diaginertia="1e-05 1e-05 1e-05" />
+            <joint name="robot0:LFJ3" type="hinge" pos="0 0 0" axis="0 1 0" range="-0.349 0.349"
+                user="1115" />
+            <geom class="robot0:D_Vizual" name="robot0:V_lfknuckle" mesh="robot0:knuckle" />
+            <body name="robot0:lfproximal" pos="0 0 0">
+                <inertial pos="0 0 0.023" quat="0.707 -0.004 0.004 0.707" mass="0.014"
+                    diaginertia="1e-05 1e-05 1e-05" />
+                <joint name="robot0:LFJ2" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.571"
+                    user="1114" />
+                <geom class="robot0:D_Vizual" name="robot0:V_lfproximal" mesh="robot0:F3" />
+                <geom class="robot0:DC_Hand" name="robot0:C_lfproximal" type="capsule"
+                    pos="0 0 0.0225" size="0.01 0.0225" />
+                <body name="robot0:lfmiddle" pos="0 0 0.045">
+                    <inertial pos="0 0 0.012" quat="0.707 0 0 0.707" mass="0.012"
+                        diaginertia="1e-05 1e-05 1e-05" />
+                    <joint name="robot0:LFJ1" type="hinge" pos="0 0 0" axis="1 0 0" range="0 1.571"
+                        user="1113" />
+                    <geom class="robot0:D_Vizual" name="robot0:V_lfmiddle" mesh="robot0:F2" />
+                    <geom class="robot0:DC_Hand" name="robot0:C_lfmiddle" type="capsule"
+                        pos="0 0 0.0125" size="0.00805 0.0125" />
+                    <body name="robot0:lfdistal" pos="0 0 0.025">
+                        <inertial pos="0 0 0.015" quat="0.707 -0.003 0.003 0.707" mass="0.01"
+                            diaginertia="1e-05 1e-05 1e-05" />
+                        <joint name="robot0:LFJ0" type="hinge" pos="0 0 0" axis="1 0 0"
+                            range="0 1.571" user="1112" />
+                        <geom class="robot0:D_Vizual" name="robot0:V_lfdistal" mesh="robot0:F1"
+                            pos="0 0 0.001" />
+                        <geom class="robot0:DC_Hand" name="robot0:C_lfdistal" type="capsule"
+                            pos="0 0 0.012" size="0.00705 0.012" condim="4" />
+                    </body>
+                </body>
+            </body>
+        </body>
+    </body>
+</mujoco>

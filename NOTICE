@@ -1,0 +1,119 @@
+rotate_any_things
+Copyright (c) 2026 RotateAnyThings Contributors
+
+The source code of this project is released under the MIT License (see LICENSE).
+
+This repository also contains third-party assets. They remain under their own
+licenses and are NOT relicensed under the MIT License. Some are non-commercial only.
+
+===============================================================================
+1. Shadow Hand model  --  assets/shadow_hand/assets/
+===============================================================================
+The MJCF model and hand meshes are derived from the OpenAI Gym robotics
+ShadowHand model, which is based on models provided by Shadow Robot Company
+(https://github.com/shadow-robot/sr_common) and on code
+(C) Vikash Kumar, CSE, UW, licensed under the Apache License, Version 2.0.
+Obtained via NVIDIA IsaacGymEnvs (assets/mjcf/open_ai_assets).
+
+The XML files in this directory have been modified by this project (see the
+comment at the top of each file).
+Full license text: LICENSES/ShadowHand-OpenAI-Apache-2.0.txt
+
+===============================================================================
+2. YCB object meshes  --  assets/shadow_hand/objects/ycb_objects/
+===============================================================================
+From the Yale-CMU-Berkeley (YCB) Object and Model Set
+(B. Calli, A. Singh, A. Walsman, S. Srinivasa, P. Abbeel, A. M. Dollar),
+https://www.ycbbenchmarks.com, licensed under Creative Commons Attribution 4.0
+International (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+The STL meshes were obtained via geometry-dex (section 5). The URDF wrapper files
+were written by this project.
+
+===============================================================================
+3. ContactDB object meshes  --  assets/shadow_hand/objects/contactdb_objects/
+===============================================================================
+Source: ContactDB (S. Brahmbhatt, C. Ham, C. C. Kemp, J. Hays, CVPR 2019),
+https://contactdb.cc.gatech.edu. Each object model keeps the license chosen by
+its original creator, as listed in the ContactDB model sheet:
+https://docs.google.com/spreadsheets/d/1v1BqZJOKQ0chPYkBFVJvfToLU7KWs-2RRb2tsJ5IDP8
+The STL meshes were obtained via geometry-dex (section 5), except pyramid.stl, which
+is a modified version of the ContactDB pyramid (CC BY-NC-SA 4.0) and is not
+byte-identical to the upstream copy. The URDF wrapper files were written by this
+project.
+
+  object          license                                        original model
+  airplane        CC BY 4.0                                      https://sketchfab.com/models/ccaad3f84f65493083a12b77d6f90b5e
+  alarm_clock     CC BY-SA 3.0                                   https://www.tinkercad.com/things/7DbC5IA3jGg-alarm-clock
+  apple           CC BY-SA 4.0                                   https://sketchfab.com/models/4e05c41fd5c14f84bea8af99c10a9d9f
+  banana          MyMiniFactory Credit-Remix-Noncommercial [NC]  https://www.myminifactory.com/object/3d-print-banana-for-scale-5721
+  binoculars      CC BY 4.0                                      https://sketchfab.com/models/78a49e51166040148e18ef563dff78c2
+  bowl            CC BY-NC-SA [NC]                               https://www.youmagine.com/designs/morphi-bowl
+  camera          CC BY 3.0                                      http://impression3d.laposte.fr/en/3d-model/game/appareil-photo-_-camera
+  cell_phone      CC BY 4.0                                      https://sketchfab.com/models/56abf3a79ad848a5a23a23919538667b
+  cube            CC BY-SA 3.0                                   https://www.tinkercad.com/things/6jx9h1I9qAT-minecraft-simple-magma-cube-minecraft
+  cup             CC BY 3.0                                      https://www.thingiverse.com/thing:87437
+  door_knob       CC BY 3.0 & CC BY-SA 3.0                       http://www.3dprintmakers.com/collection/3d-print/item/simple-drawer-knob
+  elephant        CC BY-SA 3.0                                   https://www.thingiverse.com/thing:516938
+  flute           CC BY 4.0                                      http://3dsha.re/product/folk-flute-in-tenor-alto-and-soprano-8-sizes/
+  hammer          CC BY 4.0                                      https://sketchfab.com/models/480dee0b497a47768bce4b828f700bae
+  headphones      CC BY-NC 3.0 [NC]                              https://www.tinkercad.com/things/ksogdAA2VvK-headphones
+  light_bulb      CC BY-SA 3.0                                   http://www.3dprintmakers.com/collection/3d-print/item/ceiling-fan-light-pull
+  mouse           CC BY 3.0                                      http://www.3dprintmakers.com/collection/3d-print/item/adam's-mouse
+  mug             MyMiniFactory Credit-Remix-Noncommercial [NC]  https://www.myminifactory.com/object/drink-mug-36266
+  piggy_bank      CC BY 3.0                                      http://www.3dprintmakers.com/collection/3d-print/item/piggybank
+  pyramid         CC BY-NC-SA 4.0 [NC]                           https://pinshape.com/items/8511-3d-printed-pyramid-power-iot-led-light
+  rubber_duck     CC0 1.0                                        https://www.thingiverse.com/thing:139894
+  scissors        CC BY-SA 3.0                                   http://www.3dprintmakers.com/collection/3d-print/item/toddler-scissors
+  stanford_bunny  CC BY 3.0                                      http://www.3dprintmakers.com/collection/3d-print/item/high-resolution-stanford-bunny
+  torus           CC BY-SA 3.0                                   https://www.youmagine.com/designs/juego-de-construccion
+  train           public domain                                  https://clara.io/view/4522a7fe-4402-470a-89d4-5ca93ceb3869
+  utah_teapot     CC BY-NC-SA 3.0 [NC]                           https://www.thingiverse.com/thing:918
+  water_bottle    GNU GPL v2                                     https://www.thingiverse.com/thing:24620
+  wine_glass      CC BY 3.0                                      http://www.3dprintmakers.com/collection/3d-print/item/miniature-wine-glass
+  wristwatch      CC BY 4.0                                      https://sketchfab.com/models/47ee398673c14fff9603536158a8e3c4
+
+[NC] = non-commercial use only. ShareAlike (SA) models remain under their
+ShareAlike license. GPL v2 text: LICENSES/GPL-2.0.txt.
+Note: the PyramidPair task uses pyramid.stl, which is [NC].
+
+===============================================================================
+4. MultiGrasp object meshes  --  NOT included in this repository
+===============================================================================
+The following object meshes are used by the tasks and are downloaded by
+scripts/fetch_assets.py from a pinned commit of MultiGrasp
+(https://github.com/MultiGrasp/MultiGrasp, commit 27a28b8). Each file is
+verified by SHA-256 after download:
+
+  bottle, bulb, camera, cube, cube_small, cylinder, duck, knob, mouse,
+  pear, sphere, strawberry, train
+
+MultiGrasp does not declare a license for these files. Nothing in this project
+grants any license to them. They are not redistributed here. Before using them
+commercially or redistributing them, contact the MultiGrasp authors.
+
+===============================================================================
+5. geometry-dex  --  https://github.com/huangwl18/geometry-dex
+===============================================================================
+The YCB and ContactDB meshes above were obtained from geometry-dex.
+
+MIT License
+
+Copyright (c) 2021 Wenlong Huang
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

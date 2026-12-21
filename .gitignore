@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Editor / OS
+.history/
+.DS_Store
+
+# Training outputs, logs & local lab notes
+runs
+outputs
+logs/
+wandb/
+videos/
+MUJOCO_LOG.TXT
+doc/
+
+# Meshes fetched by scripts/fetch_assets.py from MultiGrasp (no license declared; not redistributed)
+assets/shadow_hand/objects/bottle/
+assets/shadow_hand/objects/bulb/
+assets/shadow_hand/objects/camera/
+assets/shadow_hand/objects/cube/
+assets/shadow_hand/objects/cube_small/
+assets/shadow_hand/objects/cylinder/
+assets/shadow_hand/objects/duck/
+assets/shadow_hand/objects/knob/
+assets/shadow_hand/objects/mouse/
+assets/shadow_hand/objects/pear/
+assets/shadow_hand/objects/sphere/
+assets/shadow_hand/objects/strawberry/
+assets/shadow_hand/objects/train/
