@@ -61,6 +61,8 @@ class PPOConfig:
     object_pair: tuple[str, str] | None = None
     num_envs: int = 8192
     seed: int = 42
+    # Matches train_queue.sh / eval_baoding_30s.py baseline rest pose.
+    rest_pose: str = "half_grip"
 
     # Architecture & PPO variant knobs
     hidden_units: tuple[int, ...] = (512, 512, 256, 128)
@@ -96,6 +98,10 @@ class PPOConfig:
     clip_value: bool = True
     value_bootstrap: bool = True
     normalize_advantage: bool = True
+    # Matches rl_games PPODataset(permute=False) + env-major swap_and_flatten01.
+    shuffle_minibatches: bool = False
+    # Matches train.py _configure_determinism (disables TF32 matmul/cudnn).
+    allow_tf32: bool = False
 
     # RLinf-style decoupled async parameters
     max_lag: int = 2
@@ -265,6 +271,17 @@ class AsymmetricActorCritic(nn.Module):
                 _ortho_init_linear(last_critic, 1.0)
             _ortho_init_linear(self.actor_mu, 0.01)
             _ortho_init_linear(self.actor_value, 1.0)
+        else:
+            # Match rl_games network_builder.py: zero all Linear biases under default init.
+            for module in (
+                self.actor_mlp,
+                self.actor_mu,
+                self.actor_value,
+                self.critic_mlp,
+            ):
+                for sub in module.modules():
+                    if isinstance(sub, nn.Linear) and sub.bias is not None:
+                        nn.init.zeros_(sub.bias)
 
         self.actor_rms: RunningMeanStd = RunningMeanStd((actor_dim,))
         self.critic_rms: RunningMeanStd = RunningMeanStd((critic_dim,))
@@ -780,11 +797,18 @@ def ppo_update_step(
         else batch.critic_obs
     )
 
+    if cfg.normalize_obs:
+        model.actor_rms.update(actor_obs_clipped, ddp=ddp)
+        model.critic_rms.update(critic_obs_clipped, ddp=ddp)
+
     if cfg.normalize_value:
-        model.value_rms.update(batch.returns, ddp=ddp)
-        norm_returns: torch.Tensor = model.value_rms.normalize(batch.returns, clip=5.0)
+        model.value_rms.update(batch.values, ddp=ddp)
         norm_old_values: torch.Tensor = model.value_rms.normalize(
             batch.values, clip=5.0
+        )
+        model.value_rms.update(batch.returns, ddp=ddp)
+        norm_returns: torch.Tensor = model.value_rms.normalize(
+            batch.returns, clip=5.0
         )
     else:
         norm_returns = batch.returns
@@ -813,8 +837,26 @@ def ppo_update_step(
     cur_mus: torch.Tensor = batch.mus.clone()
     cur_sigmas: torch.Tensor = batch.sigmas.clone()
 
+    fixed_order: torch.Tensor | None = None
+    if not cfg.shuffle_minibatches:
+        h_len: int = int(cfg.horizon_length)
+        n_envs: int = int(cfg.num_envs)
+        if h_len > 1 and h_len * n_envs == total_samples:
+            fixed_order = (
+                torch.arange(total_samples, device=device)
+                .reshape(h_len, n_envs)
+                .transpose(0, 1)
+                .reshape(total_samples)
+            )
+        else:
+            fixed_order = torch.arange(total_samples, device=device)
+
     for mini_ep in range(int(cfg.mini_epochs)):
-        perm: torch.Tensor = torch.randperm(total_samples, device=device)
+        perm: torch.Tensor = (
+            torch.randperm(total_samples, device=device)
+            if fixed_order is None
+            else fixed_order
+        )
         mini_ep_kl: float = 0.0
         mini_ep_batches: int = 0
         for start in range(0, total_samples, mb_size):
@@ -951,10 +993,6 @@ def ppo_update_step(
         ):
             break
 
-    if cfg.normalize_obs:
-        model.actor_rms.update(actor_obs_clipped, ddp=ddp)
-        model.critic_rms.update(critic_obs_clipped, ddp=ddp)
-
     denom: float = float(max(n_updates, 1))
     return {
         "actor_loss": actor_loss_acc / denom,
@@ -962,6 +1000,7 @@ def ppo_update_step(
         "approx_kl": kl_acc / denom,
         "lr": float(actor_opt.param_groups[0]["lr"]),
         "clip_frac": clip_frac_acc / denom,
+        "sigma_mean": float(torch.exp(model.log_std.detach()).mean().item()),
         "policy_lag": float(policy_lag),
         "is_ratio_max": is_ratio_max,
     }
@@ -1102,6 +1141,12 @@ def _build_env_and_model(
     if cfg.task == "push_cube":
         env = make_push_cube_env(num_envs=cfg.num_envs, device=device, seed=seed)
     else:
+        os.environ["RAT_REST_POSE"] = cfg.rest_pose
+        print(
+            f"[DirectPPO] task={cfg.task} object={cfg.object_pair or cfg.object_type} "
+            f"rest_pose={cfg.rest_pose}",
+            flush=True,
+        )
         env = make_direct_env(
             object_type=cfg.object_type,
             object_pair=cfg.object_pair,
@@ -1241,6 +1286,8 @@ def _collect_rollout(
 def train_sync(cfg: PPOConfig) -> dict[str, float]:
     """Single-GPU synchronous PPO on a DirectEnv task."""
     torch.manual_seed(cfg.seed)
+    torch.backends.cuda.matmul.allow_tf32 = bool(cfg.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(cfg.allow_tf32)
     env: DirectEnv
     model: AsymmetricActorCritic
     env, model = _build_env_and_model(cfg, device=cfg.device, seed=cfg.seed)
@@ -1318,14 +1365,27 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
                 "curriculum_level": float(
                     getattr(getattr(env, "_swap_cycle", None), "curriculum_level", 0.0)
                 ),
+                "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
+                "adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
             }
             if epoch % cfg.log_interval == 0 or epoch == cfg.max_epochs:
-                metric_str: str = _format_task_metric(cfg, ep_stats)
+                metric_str: str = (
+                    _format_task_metric(cfg, ep_stats)
+                    if cfg.task == "push_cube"
+                    else (
+                        f"ph={ep_stats['ema_phases']:.2f} "
+                        f"cur={last_metrics['curriculum_level']:.0f} "
+                        f"init={last_metrics['init_rand_level']:.2f} "
+                        f"adr={last_metrics['adr_level']:.2f} "
+                        f"fall={ep_stats['fall_rate']:.2f}"
+                    )
+                )
                 print(
                     f"[sync ep {epoch:4d}/{cfg.max_epochs}] "
                     f"fps={fps:,.0f} (roll={roll_ms:.1f}ms upd={upd_ms:.1f}ms) "
                     f"ret={ep_stats['ep_return']:.2f} len={ep_stats['ep_len']:.1f} "
-                    f"{metric_str} kl={upd_stats['approx_kl']:.4f} lr={upd_stats['lr']:.2e}",
+                    f"{metric_str} kl={upd_stats['approx_kl']:.4f} "
+                    f"lr={upd_stats['lr']:.2e} sig={upd_stats['sigma_mean']:.3f}",
                     flush=True,
                 )
                 _log_tb(writer, last_metrics, epoch * steps_per_epoch)
@@ -1371,6 +1431,8 @@ def _ddp_worker(
 
     dev_str: str = f"cuda:{rank}"
     torch.manual_seed(cfg.seed + rank)
+    torch.backends.cuda.matmul.allow_tf32 = bool(cfg.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(cfg.allow_tf32)
     env: DirectEnv
     model: AsymmetricActorCritic
     env, model = _build_env_and_model(cfg, device=dev_str, seed=cfg.seed + rank)
@@ -1524,6 +1586,8 @@ def _async_rollout_worker(
     dev_idx: int = int(cfg.device.split(":")[-1]) if ":" in cfg.device else 0
     torch.cuda.set_device(dev_idx)
     torch.manual_seed(cfg.seed)
+    torch.backends.cuda.matmul.allow_tf32 = bool(cfg.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(cfg.allow_tf32)
 
     env: DirectEnv
     actor_copy: AsymmetricActorCritic
@@ -1561,30 +1625,20 @@ def _async_rollout_worker(
 
     try:
         while not stop_event.is_set():
-            while True:
+            while not stop_event.is_set():
                 try:
                     new_ver: int
                     new_payload: dict[str, torch.Tensor]
-                    new_ver, new_payload = weight_queue.get_nowait()
+                    if int(learner_version.value) > rollout_version:
+                        new_ver, new_payload = weight_queue.get(timeout=0.05)
+                    else:
+                        new_ver, new_payload = weight_queue.get_nowait()
                     if new_ver > rollout_version:
                         actor_copy.load_actor_payload(new_payload)
                         rollout_version = new_ver
-                except queue.Empty:
-                    break
-
-            while (
-                not stop_event.is_set()
-                and (rollout_version - int(learner_version.value)) >= cfg.max_lag
-            ):
-                try:
-                    new_ver2: int
-                    new_payload2: dict[str, torch.Tensor]
-                    new_ver2, new_payload2 = weight_queue.get(timeout=0.005)
-                    if new_ver2 > rollout_version:
-                        actor_copy.load_actor_payload(new_payload2)
-                        rollout_version = new_ver2
-                except queue.Empty:
-                    pass
+                except (queue.Empty, OSError, EOFError):
+                    if (int(learner_version.value) - rollout_version) < cfg.max_lag:
+                        break
 
             if stop_event.is_set():
                 break
@@ -1613,6 +1667,8 @@ def _async_rollout_worker(
                 except queue.Full:
                     continue
     finally:
+        rollout_queue.cancel_join_thread()
+        weight_queue.cancel_join_thread()
         env.close()
 
 
@@ -1630,6 +1686,8 @@ def _async_learner_worker(
     )
     torch.cuda.set_device(dev_idx)
     torch.manual_seed(cfg.seed)
+    torch.backends.cuda.matmul.allow_tf32 = bool(cfg.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(cfg.allow_tf32)
 
     a_dim: int
     c_dim: int
@@ -1714,13 +1772,14 @@ def _async_learner_worker(
             t_upd_end: float = time.perf_counter()
 
             new_ver: int = cur_ver + 1
-            learner_version.value = new_ver
             payload: dict[str, torch.Tensor] = model.export_actor_payload()
-            try:
-                weight_queue.get_nowait()
-            except queue.Empty:
-                pass
+            while True:
+                try:
+                    weight_queue.get_nowait()
+                except (queue.Empty, OSError, EOFError):
+                    break
             weight_queue.put((new_ver, payload))
+            learner_version.value = new_ver
 
             wait_ms: float = (t_wait1 - t_wait0) * 1000.0
             learn_ms: float = (t_upd_end - t_wait1) * 1000.0
@@ -1765,10 +1824,12 @@ def _async_learner_worker(
     finally:
         stop_event.set()
         writer.close()
+        rollout_queue.cancel_join_thread()
+        weight_queue.cancel_join_thread()
         while True:
             try:
                 rollout_queue.get_nowait()
-            except queue.Empty:
+            except (queue.Empty, OSError, EOFError):
                 break
         if wb_run is not None:
             wb_run.finish()
@@ -1790,7 +1851,7 @@ def train_async(cfg: PPOConfig) -> dict[str, float]:
         )
     ctx: Any = mp.get_context("spawn")
     rollout_queue: Any = ctx.Queue(maxsize=max(1, int(cfg.queue_size)))
-    weight_queue: Any = ctx.Queue(maxsize=1)
+    weight_queue: Any = ctx.Queue(maxsize=4)
     learner_version: Any = ctx.Value("i", 0)
     stop_event: Any = ctx.Event()
     result_queue: Any = ctx.Queue()

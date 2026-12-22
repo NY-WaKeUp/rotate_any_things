@@ -211,6 +211,10 @@ class DirectEnv:
         """Optional hook called before each physics substep when ``_has_substep_hook=True``."""
         del substep
 
+    def _post_step_events(self, info: dict[str, Any]) -> None:
+        """Optional step-mode event hook called after reward computation and before auto-reset."""
+        del info
+
     def evaluate(self) -> dict[str, Any]:
         """Compute task-level evaluation flags (``terminated``, ``time_out``, metrics)."""
         raise NotImplementedError
@@ -280,7 +284,6 @@ class DirectEnv:
         self.extras["log"] = {}
         actions_dev: torch.Tensor = actions.to(self.device)
         self._apply_action(actions_dev)
-        self.scene.write_data_to_sim()
 
         decimation: int = int(self.cfg.decimation)
         if self._has_substep_hook:
@@ -289,6 +292,7 @@ class DirectEnv:
                 self.scene.write_data_to_sim()
                 self.sim.step()
         else:
+            self.scene.write_data_to_sim()
             for _ in range(decimation):
                 self.sim.step()
 
@@ -307,6 +311,7 @@ class DirectEnv:
         self.reward_buf: torch.Tensor = reward
         self.extras["reward_terms"] = reward_terms
         self.extras["eval"] = info
+        self._post_step_events(info)
 
         reset_env_ids: torch.Tensor = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if self.cfg.auto_reset and len(reset_env_ids) > 0:

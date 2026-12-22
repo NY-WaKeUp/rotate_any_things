@@ -29,6 +29,9 @@ from rotate_any_things.direct.base_env import DirectEnv, DirectEnvCfg
 from rotate_any_things.tasks.rotate_multi.env_cfg import _pair_box
 from rotate_any_things.tasks.rotate_multi.mdp.actions import _warmup_steps
 from rotate_any_things.tasks.rotate_multi.mdp.events import (
+    RandomObjectImpulseADR,
+    baoding_adr_step,
+    init_rand_curriculum_step,
     reset_joints_rest_noise,
     reset_objects_on_palm,
     reset_robot_base_to_env_origins,
@@ -49,6 +52,15 @@ from rotate_any_things.tasks.rotate_multi.mdp.workspace_box import (
 )
 
 _HISTORY_LEN: int = 3
+_ADR_MODEL_FIELDS: tuple[str, ...] = (
+    "geom_friction",
+    "body_mass",
+    "body_ipos",
+    "body_inertia",
+    "body_iquat",
+    "actuator_gainprm",
+    "actuator_biasprm",
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +68,53 @@ class _TermCfgShim:
     """Minimal cfg shim for stateful reward callables imported from ``mdp/rewards.py``."""
 
     params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _RewardTermShim:
+    """Minimal reward term shim exposing ``func`` for shared curriculum events."""
+
+    func: Any
+
+
+class _RewardManagerShim:
+    """Minimal shim so ``mdp/events.py`` can read the ``swap_cycle`` controller."""
+
+    def __init__(self, env: "RotatePairDirectEnv") -> None:
+        self._env: RotatePairDirectEnv = env
+
+    def get_term_cfg(self, name: str) -> _RewardTermShim:
+        if name == "swap_cycle":
+            return _RewardTermShim(self._env._swap_cycle)
+        raise KeyError(name)
+
+
+class _ActionTermShim:
+    """Minimal action term shim exposing delay bounds and warmup steps to ADR events."""
+
+    def __init__(self, env: "RotatePairDirectEnv") -> None:
+        self._env: RotatePairDirectEnv = env
+
+    def set_delay_range(
+        self, min_substeps: int, max_substeps: int, resample: bool = True
+    ) -> None:
+        self._env.set_delay_range(min_substeps, max_substeps, resample=resample)
+
+    @property
+    def _warmup_steps(self) -> int:
+        return self._env._warmup_steps
+
+
+class _ActionManagerShim:
+    """Minimal shim so ``mdp/events.py`` can access the ``joint_pos`` action term."""
+
+    def __init__(self, env: "RotatePairDirectEnv") -> None:
+        self._term: _ActionTermShim = _ActionTermShim(env)
+
+    def get_term(self, name: str) -> _ActionTermShim:
+        if name == "joint_pos":
+            return self._term
+        raise KeyError(name)
 
 
 class _TerminationShim:
@@ -124,6 +183,33 @@ class RotatePairDirectEnvCfg(DirectEnvCfg):
     stall_grace_time_s: float = 1.5
     stall_min_progress_rad: float = 0.05
     stall_min_phase_num: int = 0
+    # 3-stage init-rand (SO(3)) curriculum matching env_cfg.py
+    enable_init_rand_curriculum: bool = True
+    init_curr_min_gate_level: int = 0
+    init_curr_advance_phases: float = 0.85
+    init_curr_retreat_phases: float = 0.30
+    init_curr_max_fall_rate: float = 0.85
+    init_curr_step_delta: float = 0.05
+    init_curr_max_level: float = 1.0
+    init_curr_update_interval_steps: int = 80
+    init_curr_anchor_advance_phases: float = 1.15
+    init_curr_anchor_min_gate_level: int = 0
+    init_curr_anchor_min_all_phases: float = 0.55
+    # 8-group physical ADR matching _configure_adr in env_cfg.py
+    enable_adr: bool = True
+    adr_min_gate_level: int = 12
+    adr_advance_phases: float = 3.0
+    adr_retreat_phases: float = 1.5
+    adr_step_delta: float = 0.05
+    adr_max_level: float = 1.0
+    adr_update_interval_steps: int = 300
+    adr_min_init_rand_level: float = 1.0
+    max_delay_substeps: int = 5
+    impulse_accel_xy: float = 0.8
+    impulse_accel_z: float = 0.4
+    impulse_duration_s: tuple[float, float] = (0.05, 0.12)
+    impulse_cooldown_s: tuple[float, float] = (2.2, 4.0)
+    impulse_lever_arm_m: float = 0.005
     object_label: str = "baoding"
 
 
@@ -354,6 +440,9 @@ def make_rotate_pair_direct_cfg(
         stall_grace_time_s=1.5,
         stall_min_progress_rad=0.05,
         stall_min_phase_num=0,
+        enable_init_rand_curriculum=not play,
+        enable_adr=not play,
+        max_delay_substeps=0 if play else 5,
         object_label=object_label,
     )
 
@@ -362,6 +451,11 @@ class RotatePairDirectEnv(DirectEnv):
     """Direct (ManiSkill-style) environment for Shadow Hand dual-object rotation."""
 
     cfg: RotatePairDirectEnvCfg
+
+    def _domain_randomization_fields(self) -> tuple[str, ...]:
+        if not self.cfg.play and self.cfg.enable_adr:
+            return _ADR_MODEL_FIELDS
+        return ()
 
     def _setup_task(self) -> None:
         self._robot: Entity = self.scene["robot"]
@@ -373,6 +467,7 @@ class RotatePairDirectEnv(DirectEnv):
         )
         if not self.cfg.play:
             self._init_rand_level: float = 0.0
+        self._baoding_adr_level: float = 0.0
 
         # Resolve actuated joints in exact actuator order (20 DOFs), matching BaseAction.
         act_ids_list: list[int]
@@ -420,6 +515,29 @@ class RotatePairDirectEnv(DirectEnv):
         )
         self._prev_raw_actions: torch.Tensor = torch.zeros_like(self._raw_actions)
 
+        # Substep-granular control latency ring buffer (matches RestOffsetEMAPositionAction).
+        self._max_delay_substeps: int = (
+            0 if self.cfg.play else max(0, int(self.cfg.max_delay_substeps))
+        )
+        self._delay_cap: int = self._max_delay_substeps + 1
+        self._cur_min_delay: int = 0
+        self._cur_max_delay: int = 0
+        self._delay_head: int = 0
+        self._env_arange: torch.Tensor = torch.arange(
+            self.num_envs, device=self.device, dtype=torch.long
+        )
+        self._delay_substeps: torch.Tensor = torch.zeros(
+            self.num_envs, device=self.device, dtype=torch.long
+        )
+        self._delay_buf: torch.Tensor = (
+            self._default_actuated_pos.unsqueeze(1)
+            .expand(self.num_envs, self._delay_cap, self._num_actions)
+            .clone()
+        )
+        self._processed_actions: torch.Tensor = self._default_actuated_pos.clone()
+        self._has_substep_hook: bool = self._max_delay_substeps > 0
+        self.action_manager: _ActionManagerShim = _ActionManagerShim(self)
+
         # Unified 3-frame observation history buffers [B, 3, D] (oldest -> newest).
         self._hist_initialized: bool = False
         self._pending_hist_reset_ids: torch.Tensor | None = None
@@ -465,6 +583,20 @@ class RotatePairDirectEnv(DirectEnv):
         self._swap_cycle: CycleSwapHoldReward = CycleSwapHoldReward(
             _TermCfgShim(self.cfg.swap_params), self  # type: ignore[arg-type]
         )
+        self.reward_manager: _RewardManagerShim = _RewardManagerShim(self)
+        self._impulse_adr: RandomObjectImpulseADR | None = (
+            RandomObjectImpulseADR(
+                _TermCfgShim(
+                    {
+                        "object_names": self._object_names,
+                        "cooldown_s": self.cfg.impulse_cooldown_s,
+                    }
+                ),
+                self,  # type: ignore[arg-type]
+            )
+            if (not self.cfg.play and self.cfg.enable_adr)
+            else None
+        )
         self._spin_angle: SpinAngleReward = SpinAngleReward(
             _TermCfgShim(), self  # type: ignore[arg-type]
         )
@@ -502,9 +634,55 @@ class RotatePairDirectEnv(DirectEnv):
     def _action_dim(self) -> int:
         return self._num_actions
 
+    def set_delay_range(
+        self, min_substeps: int, max_substeps: int, resample: bool = True
+    ) -> None:
+        """Update active substep delay bounds (called by ADR)."""
+        lo: int = max(0, min(int(min_substeps), self._max_delay_substeps))
+        hi: int = max(lo, min(int(max_substeps), self._max_delay_substeps))
+        self._cur_min_delay = lo
+        self._cur_max_delay = hi
+        if resample:
+            self._sample_delays(slice(None))
+
+    def _sample_delays(self, env_ids: torch.Tensor | slice | None) -> None:
+        if self._max_delay_substeps <= 0 or self._cur_max_delay <= 0:
+            if env_ids is None:
+                self._delay_substeps.zero_()
+            else:
+                self._delay_substeps[env_ids] = 0
+            return
+        idx: torch.Tensor | slice = slice(None) if env_ids is None else env_ids
+        n: int = self.num_envs if isinstance(idx, slice) else int(len(idx))
+        if n == 0:
+            return
+        sampled: torch.Tensor = torch.randint(
+            self._cur_min_delay,
+            self._cur_max_delay + 1,
+            (n,),
+            device=self.device,
+            dtype=torch.long,
+        )
+        self._delay_substeps[idx] = sampled
+
     def _initialize_episode(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
             return
+        if not self.cfg.play and self.cfg.enable_init_rand_curriculum:
+            init_rand_curriculum_step(
+                self,  # type: ignore[arg-type]
+                env_ids,
+                min_gate_level=self.cfg.init_curr_min_gate_level,
+                advance_phases=self.cfg.init_curr_advance_phases,
+                retreat_phases=self.cfg.init_curr_retreat_phases,
+                max_fall_rate=self.cfg.init_curr_max_fall_rate,
+                step_delta=self.cfg.init_curr_step_delta,
+                max_level=self.cfg.init_curr_max_level,
+                update_interval_steps=self.cfg.init_curr_update_interval_steps,
+                anchor_advance_phases=self.cfg.init_curr_anchor_advance_phases,
+                anchor_min_gate_level=self.cfg.init_curr_anchor_min_gate_level,
+                anchor_min_all_phases=self.cfg.init_curr_anchor_min_all_phases,
+            )
         reset_robot_base_to_env_origins(self, env_ids, asset_cfg=self._reset_robot_cfg)  # type: ignore[arg-type]
         reset_joints_rest_noise(
             self,  # type: ignore[arg-type]
@@ -540,11 +718,29 @@ class RotatePairDirectEnv(DirectEnv):
             pair_center_x_noise=self.cfg.pair_center_x_noise,
             pair_center_z_noise=self.cfg.pair_center_z_noise,
         )
+        if not self.cfg.play and self.cfg.enable_adr:
+            baoding_adr_step(
+                self,  # type: ignore[arg-type]
+                env_ids,
+                min_gate_level=self.cfg.adr_min_gate_level,
+                advance_phases=self.cfg.adr_advance_phases,
+                retreat_phases=self.cfg.adr_retreat_phases,
+                step_delta=self.cfg.adr_step_delta,
+                max_level=self.cfg.adr_max_level,
+                max_delay_substeps=self._max_delay_substeps,
+                adr_update_interval_steps=self.cfg.adr_update_interval_steps,
+                min_init_rand_level=self.cfg.adr_min_init_rand_level,
+            )
+        if self._impulse_adr is not None:
+            self._impulse_adr.reset(env_ids)
 
         self._raw_actions[env_ids] = 0.0
         self._prev_raw_actions[env_ids] = 0.0
         self._warmup_hold_pos[env_ids] = self._default_actuated_pos[env_ids]
         self._prev_target[env_ids] = self._default_actuated_pos[env_ids]
+        self._processed_actions[env_ids] = self._default_actuated_pos[env_ids]
+        self._delay_buf[env_ids] = self._default_actuated_pos[env_ids].unsqueeze(1)
+        self._sample_delays(env_ids)
 
         self._swap_cycle.reset(env_ids)
         self._spin_angle.reset(env_ids)
@@ -600,10 +796,53 @@ class RotatePairDirectEnv(DirectEnv):
             target: torch.Tensor = torch.where(in_warmup, hold_pose, smoothed)
         else:
             target = smoothed
+        self._processed_actions.copy_(target)
         self._prev_target.copy_(target)
+        if self._max_delay_substeps <= 0:
+            self._robot.set_joint_position_target(
+                target, joint_ids=self._actuated_joint_ids
+            )
+
+    def _substep_hook(self, substep: int) -> None:
+        del substep
+        self._delay_head = (self._delay_head + 1) % self._delay_cap
+        self._delay_buf[:, self._delay_head, :] = self._processed_actions
+        read_idx: torch.Tensor = (
+            self._delay_head - self._delay_substeps
+        ) % self._delay_cap
+        delayed_target: torch.Tensor = self._delay_buf[self._env_arange, read_idx, :]
+        eff_wu: int = self._effective_warmup_steps()
+        cmd_target: torch.Tensor
+        if eff_wu > 0:
+            in_warmup: torch.Tensor = (self.episode_length_buf < eff_wu).unsqueeze(-1)
+            hold_pose: torch.Tensor = (
+                self._warmup_hold_pos
+                if self._hold_reset_pose_in_warmup
+                else self._default_actuated_pos
+            )
+            cmd_target = torch.where(in_warmup, hold_pose, delayed_target)
+        else:
+            cmd_target = delayed_target
+        encoder_bias: torch.Tensor = self._robot.data.encoder_bias[
+            :, self._actuated_joint_ids
+        ]
         self._robot.set_joint_position_target(
-            target, joint_ids=self._actuated_joint_ids
+            cmd_target - encoder_bias, joint_ids=self._actuated_joint_ids
         )
+
+    def _post_step_events(self, info: dict[str, Any]) -> None:
+        del info
+        if self._impulse_adr is not None:
+            self._impulse_adr(
+                self,  # type: ignore[arg-type]
+                None,
+                object_names=self._object_names,
+                accel_xy=self.cfg.impulse_accel_xy,
+                accel_z=self.cfg.impulse_accel_z,
+                duration_s=self.cfg.impulse_duration_s,
+                cooldown_s=self.cfg.impulse_cooldown_s,
+                lever_arm_m=self.cfg.impulse_lever_arm_m,
+            )
 
     def evaluate(self) -> dict[str, Any]:
         time_out: torch.Tensor = self.episode_length_buf >= self.max_episode_length

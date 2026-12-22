@@ -160,6 +160,70 @@ def test_direct_env_corruption_smoke() -> None:
         dir_env.close()
 
 
+def test_direct_env_curriculum_and_adr() -> None:
+    """Training mode enables DR expansion, SO(3) init-rand curriculum, 8-group ADR, delay, and impulses."""
+    dir_env: RotatePairDirectEnv = make_direct_env(
+        object_type="baoding",
+        num_envs=16,
+        device="cuda:0",
+        seed=42,
+        play=False,
+    )
+    try:
+        assert int(dir_env.sim.model.geom_friction.shape[0]) == 16
+        assert int(dir_env.sim.model.body_mass.shape[0]) == 16
+        assert int(dir_env.sim.model.actuator_gainprm.shape[0]) == 16
+        assert dir_env._has_substep_hook is True
+        assert dir_env._impulse_adr is not None
+
+        dir_env.reset(seed=42)
+        reset_ids: torch.Tensor = torch.arange(16, device=dir_env.device, dtype=torch.long)
+
+        # Advance SO(3) init_rand curriculum.
+        dir_env._swap_cycle.ema_phases = 1.0
+        dir_env.common_step_counter = int(dir_env.cfg.init_curr_update_interval_steps) + 1
+        dir_env.reset(env_ids=reset_ids)
+        assert float(dir_env._init_rand_level) > 0.0, (
+            f"Expected init_rand_level > 0, got {dir_env._init_rand_level}"
+        )
+
+        # Advance ADR level to 1.0 and verify per-env physics DR mutations + delay range.
+        prev_fric: torch.Tensor = dir_env.sim.model.geom_friction.clone()
+        prev_mass: torch.Tensor = dir_env.sim.model.body_mass.clone()
+        prev_bias: torch.Tensor = dir_env._robot.data.encoder_bias.clone()
+        dir_env._init_rand_level = 1.0
+        dir_env._baoding_adr_level = 0.95
+        dir_env._swap_cycle.curriculum_level = int(dir_env.cfg.adr_min_gate_level)
+        dir_env._swap_cycle.ema_phases = float(dir_env.cfg.adr_advance_phases) + 0.5
+        dir_env.common_step_counter += int(dir_env.cfg.adr_update_interval_steps) + 1
+        dir_env.reset(env_ids=reset_ids)
+        assert float(dir_env._baoding_adr_level) == 1.0, (
+            f"Expected adr_level == 1.0, got {dir_env._baoding_adr_level}"
+        )
+        assert int(dir_env._cur_max_delay) == int(dir_env.cfg.max_delay_substeps)
+        assert not torch.equal(dir_env.sim.model.geom_friction, prev_fric)
+        assert not torch.equal(dir_env.sim.model.body_mass, prev_mass)
+        assert not torch.equal(dir_env._robot.data.encoder_bias, prev_bias)
+
+        # Step with active ADR (substep delay + encoder bias + impulse ADR).
+        dir_env._impulse_adr._cooldown.fill_(0.0)
+        act: torch.Tensor = torch.zeros((16, 20), device=dir_env.device)
+        for _ in range(5):
+            obs: dict[str, torch.Tensor]
+            rew: torch.Tensor
+            obs, rew, _, _, _ = dir_env.step(act)
+            assert torch.isfinite(obs["actor"]).all()
+            assert torch.isfinite(obs["critic"]).all()
+            assert torch.isfinite(rew).all()
+
+        # Verify reset clears active impulses.
+        dir_env._impulse_adr._active.fill_(True)
+        dir_env.reset(env_ids=reset_ids)
+        assert not bool(dir_env._impulse_adr._active.any())
+    finally:
+        dir_env.close()
+
+
 if __name__ == "__main__":
     test_baoding_direct_env_matches_manager_env()
     print("PASS: test_baoding_direct_env_matches_manager_env")
@@ -167,4 +231,6 @@ if __name__ == "__main__":
     print("PASS: test_cylinder_pair_direct_env_matches_manager_env")
     test_direct_env_corruption_smoke()
     print("PASS: test_direct_env_corruption_smoke")
+    test_direct_env_curriculum_and_adr()
+    print("PASS: test_direct_env_curriculum_and_adr")
 

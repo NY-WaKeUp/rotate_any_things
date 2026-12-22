@@ -87,18 +87,43 @@ def load_rl_games_policy(
         str(checkpoint_path), map_location="cpu", weights_only=False
     )
     state_dict: dict[str, torch.Tensor] = raw_ckpt["model"]
-    mean: torch.Tensor = state_dict["running_mean_std.running_mean"].to(device).float()
-    var: torch.Tensor = state_dict["running_mean_std.running_var"].to(device).float()
-    weights: list[torch.Tensor] = [
-        state_dict[f"a2c_network.actor_mlp.{idx}.weight"].to(device).float()
-        for idx in (0, 2, 4, 6)
-    ]
-    biases: list[torch.Tensor] = [
-        state_dict[f"a2c_network.actor_mlp.{idx}.bias"].to(device).float()
-        for idx in (0, 2, 4, 6)
-    ]
-    mu_weight: torch.Tensor = state_dict["a2c_network.mu.weight"].to(device).float()
-    mu_bias: torch.Tensor = state_dict["a2c_network.mu.bias"].to(device).float()
+    mean: torch.Tensor
+    var: torch.Tensor
+    weights: list[torch.Tensor]
+    biases: list[torch.Tensor]
+    mu_weight: torch.Tensor
+    mu_bias: torch.Tensor
+    if "actor_rms.mean" in state_dict and "actor_mu.weight" in state_dict:
+        mean = state_dict["actor_rms.mean"].to(device).float()
+        var = state_dict["actor_rms.var"].to(device).float()
+        layer_indices: list[int] = sorted(
+            int(k.split(".")[1])
+            for k in state_dict
+            if k.startswith("actor_mlp.") and k.endswith(".weight")
+        )
+        weights = [
+            state_dict[f"actor_mlp.{idx}.weight"].to(device).float()
+            for idx in layer_indices
+        ]
+        biases = [
+            state_dict[f"actor_mlp.{idx}.bias"].to(device).float()
+            for idx in layer_indices
+        ]
+        mu_weight = state_dict["actor_mu.weight"].to(device).float()
+        mu_bias = state_dict["actor_mu.bias"].to(device).float()
+    else:
+        mean = state_dict["running_mean_std.running_mean"].to(device).float()
+        var = state_dict["running_mean_std.running_var"].to(device).float()
+        weights = [
+            state_dict[f"a2c_network.actor_mlp.{idx}.weight"].to(device).float()
+            for idx in (0, 2, 4, 6)
+        ]
+        biases = [
+            state_dict[f"a2c_network.actor_mlp.{idx}.bias"].to(device).float()
+            for idx in (0, 2, 4, 6)
+        ]
+        mu_weight = state_dict["a2c_network.mu.weight"].to(device).float()
+        mu_bias = state_dict["a2c_network.mu.bias"].to(device).float()
 
     def policy_fn(obs_in: dict[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
         actor_obs: torch.Tensor = (

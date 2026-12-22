@@ -220,6 +220,57 @@ def test_cleanrl_orthogonal_variant() -> None:
     assert float(model.actor_rms.count.item()) < 1e-3
 
 
+def test_rl_games_alignment_defaults() -> None:
+    """Verify default init zero biases, TF32/shuffle defaults, and upfront RMS updates."""
+    cfg: PPOConfig = PPOConfig(
+        num_envs=64,
+        horizon_length=4,
+        minibatch_size=64,
+        mini_epochs=2,
+    )
+    assert cfg.shuffle_minibatches is False
+    assert cfg.allow_tf32 is False
+    assert cfg.rest_pose == "half_grip"
+
+    model: AsymmetricActorCritic = AsymmetricActorCritic(
+        actor_dim=187, critic_dim=201, action_dim=20, init_mode="default"
+    )
+    for mod in (model.actor_mlp, model.actor_mu, model.actor_value, model.critic_mlp):
+        for sub in mod.modules():
+            if isinstance(sub, torch.nn.Linear) and sub.bias is not None:
+                assert torch.all(sub.bias == 0.0), "Expected zero bias under default init"
+
+    actor_opt: torch.optim.Adam = torch.optim.Adam(model.actor_parameters(), lr=cfg.lr)
+    critic_opt: torch.optim.Adam = torch.optim.Adam(model.critic_parameters(), lr=cfg.lr)
+    actor_obs: torch.Tensor = torch.randn(256, 187)
+    critic_obs: torch.Tensor = torch.randn(256, 201)
+    actions: torch.Tensor
+    lp: torch.Tensor
+    val: torch.Tensor
+    mu: torch.Tensor
+    sig: torch.Tensor
+    actions, lp, val, mu, sig = model.act(actor_obs, critic_obs)
+    batch: RolloutBatch = RolloutBatch(
+        actor_obs=actor_obs,
+        critic_obs=critic_obs,
+        actions=actions,
+        log_probs=lp,
+        values=val,
+        returns=val + torch.randn(256) * 0.5,
+        advantages=torch.randn(256),
+        mus=mu,
+        sigmas=sig,
+        policy_version=0,
+    )
+    stats: dict[str, float] = ppo_update_step(
+        model, actor_opt, critic_opt, batch, cfg, ddp=False, policy_lag=0
+    )
+    assert float(model.actor_rms.count.item()) > 256.0
+    assert float(model.critic_rms.count.item()) > 256.0
+    assert float(model.value_rms.count.item()) > 512.0
+    assert torch.isfinite(torch.tensor(stats["sigma_mean"]))
+
+
 if __name__ == "__main__":
     test_running_mean_std()
     print("PASS: test_running_mean_std")
@@ -231,3 +282,5 @@ if __name__ == "__main__":
     print("PASS: test_ppo_update_sync_and_async_lag")
     test_cleanrl_orthogonal_variant()
     print("PASS: test_cleanrl_orthogonal_variant")
+    test_rl_games_alignment_defaults()
+    print("PASS: test_rl_games_alignment_defaults")
