@@ -10,7 +10,9 @@ from rotate_any_things.rl.ppo import (
     RolloutBatch,
     RolloutBuffer,
     RunningMeanStd,
+    compute_gae_from_tensors,
     ppo_update_step,
+    train_single_gpu_async,
 )
 
 
@@ -271,6 +273,85 @@ def test_rl_games_alignment_defaults() -> None:
     assert torch.isfinite(torch.tensor(stats["sigma_mean"]))
 
 
+def test_warp_gae_parity() -> None:
+    """Verify CUDA Warp GAE kernel matches CPU PyTorch reference within 1e-5."""
+    if not torch.cuda.is_available():
+        return
+    gen: torch.Generator = torch.Generator().manual_seed(123)
+    h: int = 16
+    b: int = 256
+    actor_obs: torch.Tensor = torch.randn((h, b, 4), generator=gen)
+    critic_obs: torch.Tensor = torch.randn((h, b, 4), generator=gen)
+    actions: torch.Tensor = torch.randn((h, b, 2), generator=gen)
+    log_probs: torch.Tensor = torch.randn((h, b), generator=gen)
+    rewards: torch.Tensor = torch.randn((h, b), generator=gen)
+    dones: torch.Tensor = torch.rand((h, b), generator=gen) < 0.15
+    time_outs: torch.Tensor = dones & (torch.rand((h, b), generator=gen) < 0.5)
+    values: torch.Tensor = torch.randn((h, b), generator=gen)
+    last_values: torch.Tensor = torch.randn((b,), generator=gen)
+    mus: torch.Tensor = torch.zeros((h, b, 2))
+    sigmas: torch.Tensor = torch.ones((h, b, 2))
+
+    ref_batch: RolloutBatch = compute_gae_from_tensors(
+        actor_obs=actor_obs,
+        critic_obs=critic_obs,
+        actions=actions,
+        log_probs=log_probs,
+        rewards=rewards,
+        dones=dones,
+        time_outs=time_outs,
+        values=values,
+        last_values=last_values,
+        mus=mus,
+        sigmas=sigmas,
+        gamma=0.99,
+        tau=0.95,
+        reward_scale=0.01,
+        value_bootstrap=True,
+    )
+    gpu_batch: RolloutBatch = compute_gae_from_tensors(
+        actor_obs=actor_obs.cuda(),
+        critic_obs=critic_obs.cuda(),
+        actions=actions.cuda(),
+        log_probs=log_probs.cuda(),
+        rewards=rewards.cuda(),
+        dones=dones.cuda(),
+        time_outs=time_outs.cuda(),
+        values=values.cuda(),
+        last_values=last_values.cuda(),
+        mus=mus.cuda(),
+        sigmas=sigmas.cuda(),
+        gamma=0.99,
+        tau=0.95,
+        reward_scale=0.01,
+        value_bootstrap=True,
+    )
+    assert torch.allclose(gpu_batch.advantages.cpu(), ref_batch.advantages, atol=1e-5)
+    assert torch.allclose(gpu_batch.returns.cpu(), ref_batch.returns, atol=1e-5)
+
+
+def test_single_gpu_async_smoke() -> None:
+    """Verify single_gpu_async 2-stream double-buffered training runs cleanly."""
+    if not torch.cuda.is_available():
+        return
+    cfg: PPOConfig = PPOConfig(
+        task="rotate_pair",
+        object_type="baoding",
+        num_envs=16,
+        horizon_length=4,
+        minibatch_size=32,
+        mini_epochs=2,
+        max_epochs=4,
+        log_interval=2,
+        save_interval=0,
+        mode="single_gpu_async",
+        out_dir="/tmp/rat_single_gpu_async_smoke",
+    )
+    metrics: dict[str, float] = train_single_gpu_async(cfg)
+    assert metrics["avg_fps"] > 0.0
+    assert torch.isfinite(torch.tensor(metrics["approx_kl"]))
+
+
 if __name__ == "__main__":
     test_running_mean_std()
     print("PASS: test_running_mean_std")
@@ -284,3 +365,7 @@ if __name__ == "__main__":
     print("PASS: test_cleanrl_orthogonal_variant")
     test_rl_games_alignment_defaults()
     print("PASS: test_rl_games_alignment_defaults")
+    test_warp_gae_parity()
+    print("PASS: test_warp_gae_parity")
+    test_single_gpu_async_smoke()
+    print("PASS: test_single_gpu_async_smoke")

@@ -68,6 +68,9 @@ class DirectEnv:
         self.extras: dict[str, Any] = {}
         self.obs_buf: dict[str, torch.Tensor] = {}
         self._has_substep_hook: bool = False
+        # Set True when a subclass substep kernel writes sim.data.ctrl directly,
+        # avoiding 10 redundant scene.write_data_to_sim() scatter calls per step.
+        self._substep_writes_sim_directly: bool = False
 
         self.scene: Scene = Scene(self.cfg.scene, device=device)
         self.sim: Simulation = Simulation(
@@ -257,7 +260,9 @@ class DirectEnv:
         self._initialize_episode(env_ids)
         self.scene.write_data_to_sim()
         self.sim.forward()
-        self.sim.sense()
+        # Skip empty sensor pass when no sensors are configured on the scene.
+        if self.scene.sensor_context is not None:
+            self.sim.sense()
 
         self.obs_buf = self._get_obs({}, update_history=True, env_ids=env_ids)
         return self.obs_buf, self.extras
@@ -287,10 +292,16 @@ class DirectEnv:
 
         decimation: int = int(self.cfg.decimation)
         if self._has_substep_hook:
-            for substep in range(decimation):
-                self._substep_hook(substep)
-                self.scene.write_data_to_sim()
-                self.sim.step()
+            if self._substep_writes_sim_directly:
+                # Substep hook already populated sim.data.ctrl via Warp kernel.
+                for substep in range(decimation):
+                    self._substep_hook(substep)
+                    self.sim.step()
+            else:
+                for substep in range(decimation):
+                    self._substep_hook(substep)
+                    self.scene.write_data_to_sim()
+                    self.sim.step()
         else:
             self.scene.write_data_to_sim()
             for _ in range(decimation):
@@ -324,7 +335,9 @@ class DirectEnv:
             self._manual_reset_pending[reset_env_ids] = True
 
         self.sim.forward()
-        self.sim.sense()
+        # Skip empty sensor pass when no sensors are configured on the scene.
+        if self.scene.sensor_context is not None:
+            self.sim.sense()
         self.obs_buf = self._get_obs(info, update_history=True)
         return (
             self.obs_buf,

@@ -224,6 +224,226 @@ def test_direct_env_curriculum_and_adr() -> None:
         dir_env.close()
 
 
+def test_cached_reset_closed_form_adr_and_warp_substep_parity() -> None:
+    """Verify cached reset, closed-form ADR/set_const, and Warp substep kernel exact parity."""
+    from mjlab.envs.mdp import dr as mdp_dr
+    from mjlab.managers.scene_entity_config import SceneEntityCfg
+    from rotate_any_things.tasks.rotate_multi.mdp.events import (
+        RecomputeLevel,
+        reset_objects_on_palm,
+    )
+    from rotate_any_things.tasks.rotate_multi.mdp.workspace_box import task_frame_state
+
+    dir_env: RotatePairDirectEnv = make_direct_env(
+        object_type="baoding",
+        num_envs=16,
+        device="cuda:0",
+        seed=42,
+        play=False,
+    )
+    try:
+        assert dir_env._use_warp_substep is True
+        assert dir_env._substep_writes_sim_directly is True
+        assert dir_env._adr_closed_form_ready is True
+
+        dir_env.reset(seed=42)
+        env_ids: torch.Tensor = torch.arange(16, device=dir_env.device, dtype=torch.long)
+
+        # 1. Fast reset vs events.reset_objects_on_palm (same seed, both at init_rand_level=1.0).
+        dir_env._init_rand_level = 1.0
+        torch.manual_seed(777)
+        reset_objects_on_palm(
+            dir_env,  # type: ignore[arg-type]
+            env_ids,
+            object_names=dir_env._object_names,
+            clearance=0.001,
+            center_x=0.0,
+            center_z=dir_env._reset_center_z,
+            pair_gap=0.002,
+            pair_axis_noise=0.001,
+            plane_noise=0.00375,
+            contact_radius=dir_env._reset_contact_radius,
+            extents=dir_env.cfg.pair_extents,
+            support_vertices=dir_env.cfg.pair_support_verts,
+            random_orientation=dir_env.cfg.random_orientation,
+            scale_by_init_rand_level=dir_env.cfg.scale_reset_by_init_rand_level,
+            orient_scale_by_init_rand_level=dir_env.cfg.scale_reset_by_init_rand_level,
+            yaw_tilt_curriculum=dir_env.cfg.yaw_tilt_curriculum,
+            min_tilt_cap_frac=dir_env.cfg.min_tilt_cap_frac,
+            default_orient_level=dir_env.cfg.default_orient_level,
+            canonical_anchor_frac=dir_env.cfg.canonical_anchor_frac,
+            pair_center_x_noise=dir_env.cfg.pair_center_x_noise,
+            pair_center_z_noise=dir_env.cfg.pair_center_z_noise,
+        )
+        ref_p1: torch.Tensor = dir_env._obj1.data.root_link_pos_w.clone()
+        ref_q1: torch.Tensor = dir_env._obj1.data.root_link_quat_w.clone()
+        ref_p2: torch.Tensor = dir_env._obj2.data.root_link_pos_w.clone()
+        ref_q2: torch.Tensor = dir_env._obj2.data.root_link_quat_w.clone()
+        tf_ref: object = task_frame_state(dir_env)
+        ref_center: torch.Tensor = tf_ref.center.clone()  # type: ignore[attr-defined]
+        ref_axis: torch.Tensor = tf_ref.pair_axis.clone()  # type: ignore[attr-defined]
+
+        torch.manual_seed(777)
+        dir_env._reset_objects_on_palm(env_ids)
+        dir_env.scene.write_data_to_sim()
+        dir_env.sim.forward()
+        tf_cached: object = task_frame_state(dir_env)
+        assert torch.allclose(dir_env._obj1.data.root_link_pos_w, ref_p1, atol=1e-5)
+        assert torch.allclose(dir_env._obj1.data.root_link_quat_w, ref_q1, atol=1e-5)
+        assert torch.allclose(dir_env._obj2.data.root_link_pos_w, ref_p2, atol=1e-5)
+        assert torch.allclose(dir_env._obj2.data.root_link_quat_w, ref_q2, atol=1e-5)
+        assert torch.allclose(tf_cached.center, ref_center, atol=1e-5)  # type: ignore[attr-defined]
+        assert torch.allclose(tf_cached.pair_axis, ref_axis, atol=1e-5)  # type: ignore[attr-defined]
+
+        # 2. Closed-form pseudo_inertia + per-world set_const vs exact float64 MuJoCo CPU & mjwarp.set_const.
+        import mujoco
+        import numpy as np
+
+        dir_env._baoding_adr_level = 1.0
+        dir_env._apply_adr(env_ids)
+        body_id: int = dir_env._adr_obj_body_ids[0]
+        dof_start: int = dir_env._adr_obj_free_dof_starts[0]
+        actual_mass0: float = float(dir_env.sim.model.body_mass[0, body_id].item())
+        actual_inertia0: torch.Tensor = dir_env.sim.model.body_inertia[0, body_id].clone()
+        actual_ipos0: torch.Tensor = dir_env.sim.model.body_ipos[0, body_id].clone()
+        actual_subtreemass: torch.Tensor = dir_env.sim.model.body_subtreemass[0, body_id].clone()
+        actual_body_invweight0: torch.Tensor = dir_env.sim.model.body_invweight0[0, body_id].clone()
+        actual_dof_invweight0: torch.Tensor = dir_env.sim.model.dof_invweight0[
+            0, dof_start : dof_start + 6
+        ].clone()
+        # Check per-world values actually differ across envs (not broadcast from world 0).
+        assert not torch.equal(
+            dir_env.sim.model.body_subtreemass[0, body_id],
+            dir_env.sim.model.body_subtreemass[1, body_id],
+        )
+        # Check against exact float64 MuJoCo CPU mj_setConst.
+        mj_model: mujoco.MjModel = dir_env.sim.mj_model
+        mj_data: mujoco.MjData = mujoco.MjData(mj_model)
+        saved_simple: int = int(mj_model.body_simple[body_id])
+        saved_mass: float = float(mj_model.body_mass[body_id])
+        saved_inertia: np.ndarray = mj_model.body_inertia[body_id].copy()
+        saved_ipos: np.ndarray = mj_model.body_ipos[body_id].copy()
+        mj_model.body_simple[body_id] = 0
+        mj_model.body_mass[body_id] = actual_mass0
+        mj_model.body_inertia[body_id] = actual_inertia0.cpu().numpy()
+        mj_model.body_ipos[body_id] = actual_ipos0.cpu().numpy()
+        mujoco.mj_setConst(mj_model, mj_data)
+        mujoco_cpu_subtreemass: torch.Tensor = torch.tensor(
+            float(mj_model.body_subtreemass[body_id]),
+            device=dir_env.device,
+            dtype=torch.float32,
+        )
+        mujoco_cpu_body_invweight0: torch.Tensor = torch.tensor(
+            mj_model.body_invweight0[body_id], device=dir_env.device, dtype=torch.float32
+        )
+        mujoco_cpu_dof_invweight0: torch.Tensor = torch.tensor(
+            mj_model.dof_invweight0[dof_start : dof_start + 6],
+            device=dir_env.device,
+            dtype=torch.float32,
+        )
+        mj_model.body_simple[body_id] = saved_simple
+        mj_model.body_mass[body_id] = saved_mass
+        mj_model.body_inertia[body_id] = saved_inertia
+        mj_model.body_ipos[body_id] = saved_ipos
+        assert torch.allclose(
+            actual_subtreemass, mujoco_cpu_subtreemass, atol=1e-4, rtol=1e-5
+        ), (
+            f"subtreemass vs MuJoCo CPU diff="
+            f"{(actual_subtreemass - mujoco_cpu_subtreemass).abs().item()}"
+        )
+        assert torch.allclose(
+            actual_body_invweight0, mujoco_cpu_body_invweight0, atol=1e-4, rtol=1e-5
+        ), (
+            f"body_invweight0 vs MuJoCo CPU diff="
+            f"{(actual_body_invweight0 - mujoco_cpu_body_invweight0).abs().max().item()}"
+        )
+        assert torch.allclose(
+            actual_dof_invweight0, mujoco_cpu_dof_invweight0, atol=1e-4, rtol=1e-5
+        ), (
+            f"dof_invweight0 vs MuJoCo CPU diff="
+            f"{(actual_dof_invweight0 - mujoco_cpu_dof_invweight0).abs().max().item()}"
+        )
+        # Check closed-form mass/inertia match mjwarp.set_const on world 0 (rtol=6e-3 for float32 Cholesky).
+        dir_env.sim.recompute_constants(RecomputeLevel.set_const)
+        mjwarp_subtreemass: torch.Tensor = dir_env.sim.model.body_subtreemass[0, body_id]
+        mjwarp_body_invweight0: torch.Tensor = dir_env.sim.model.body_invweight0[0, body_id]
+        mjwarp_dof_invweight0: torch.Tensor = dir_env.sim.model.dof_invweight0[
+            0, dof_start : dof_start + 6
+        ]
+        assert torch.allclose(
+            actual_subtreemass, mjwarp_subtreemass, atol=1e-5, rtol=1e-4
+        ), (
+            f"subtreemass diff={(actual_subtreemass - mjwarp_subtreemass).abs().item()}"
+        )
+        assert torch.allclose(
+            actual_body_invweight0, mjwarp_body_invweight0, atol=1e-3, rtol=6e-3
+        ), (
+            f"body_invweight0 diff="
+            f"{(actual_body_invweight0 - mjwarp_body_invweight0).abs().max().item()}"
+        )
+        assert torch.allclose(
+            actual_dof_invweight0, mjwarp_dof_invweight0, atol=1e-3, rtol=6e-3
+        ), (
+            f"dof_invweight0 diff="
+            f"{(actual_dof_invweight0 - mjwarp_dof_invweight0).abs().max().item()}"
+        )
+        # Verify closed-form mass/inertia against mdp_dr.pseudo_inertia with same alpha/t.
+        obj_cfg: SceneEntityCfg = SceneEntityCfg("object_1", body_names=("object",))
+        obj_cfg.resolve(dir_env.scene)
+        mass_before: torch.Tensor = dir_env.sim.model.body_mass[:, body_id].clone()
+        mdp_dr.pseudo_inertia(
+            dir_env,
+            env_ids,
+            alpha_range=(0.05, 0.05),
+            t_range=(0.001, 0.001),
+            asset_cfg=obj_cfg,
+        )
+        mjwarp_mass_fixed: torch.Tensor = dir_env.sim.model.body_mass[:, body_id].clone()
+        mjwarp_inertia_fixed: torch.Tensor = dir_env.sim.model.body_inertia[:, body_id].clone()
+        mjwarp_ipos_fixed: torch.Tensor = dir_env.sim.model.body_ipos[:, body_id].clone()
+        scale_fixed: float = float(torch.exp(torch.tensor(2.0 * 0.05)).item())
+        expected_mass: torch.Tensor = dir_env._adr_def_obj_mass[0] * scale_fixed
+        expected_inertia: torch.Tensor = dir_env._adr_def_obj_inertia[0] * scale_fixed
+        expected_ipos: torch.Tensor = dir_env._adr_def_obj_ipos[0] + 0.001
+        assert torch.allclose(
+            mjwarp_mass_fixed, expected_mass.expand_as(mjwarp_mass_fixed), atol=1e-5
+        )
+        assert torch.allclose(
+            mjwarp_inertia_fixed, expected_inertia.expand_as(mjwarp_inertia_fixed), atol=1e-6
+        )
+        assert torch.allclose(
+            mjwarp_ipos_fixed, expected_ipos.expand_as(mjwarp_ipos_fixed), atol=1e-5
+        )
+        assert not torch.equal(mass_before, mjwarp_mass_fixed)
+
+        # 3. Warp substep delay kernel vs PyTorch set_joint_position_target + write_data_to_sim.
+        dir_env.set_delay_range(0, dir_env._max_delay_substeps, resample=True)
+        dir_env._robot.data.encoder_bias.uniform_(-0.01, 0.01)
+        dir_env.episode_length_buf[:4] = 0
+        dir_env.episode_length_buf[4:] = 100
+        dir_env._processed_actions.uniform_(-0.5, 0.5)
+        head_before: int = dir_env._delay_head
+        buf_before: torch.Tensor = dir_env._delay_buf.clone()
+
+        dir_env._use_warp_substep = True
+        dir_env._substep_hook(0)
+        warp_ctrl: torch.Tensor = dir_env.sim.data.ctrl.clone()
+
+        dir_env._delay_head = head_before
+        dir_env._delay_buf.copy_(buf_before)
+        dir_env._use_warp_substep = False
+        dir_env._substep_hook(0)
+        dir_env.scene.write_data_to_sim()
+        ref_ctrl: torch.Tensor = dir_env.sim.data.ctrl.clone()
+        dir_env._use_warp_substep = True
+
+        assert torch.allclose(warp_ctrl, ref_ctrl, atol=1e-6), (
+            f"Warp substep ctrl mismatch: max diff={(warp_ctrl - ref_ctrl).abs().max().item()}"
+        )
+    finally:
+        dir_env.close()
+
+
 if __name__ == "__main__":
     test_baoding_direct_env_matches_manager_env()
     print("PASS: test_baoding_direct_env_matches_manager_env")
@@ -233,4 +453,6 @@ if __name__ == "__main__":
     print("PASS: test_direct_env_corruption_smoke")
     test_direct_env_curriculum_and_adr()
     print("PASS: test_direct_env_curriculum_and_adr")
+    test_cached_reset_closed_form_adr_and_warp_substep_parity()
+    print("PASS: test_cached_reset_closed_form_adr_and_warp_substep_parity")
 

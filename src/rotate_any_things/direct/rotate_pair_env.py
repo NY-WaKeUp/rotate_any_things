@@ -8,14 +8,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import warp as wp
 
+from mjlab.actuator.builtin_actuator import BuiltinPositionActuator
 from mjlab.entity import Entity, EntityCfg
 from mjlab.envs.mdp import terminations as mdp_term
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.scene import SceneCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
-from mjlab.utils.lab_api.math import matrix_from_quat
+from mjlab.utils.lab_api.math import matrix_from_quat, quat_conjugate, quat_mul
 from mjlab.viewer import ViewerConfig
 
 from rotate_any_things.assets import (
@@ -28,8 +30,14 @@ from rotate_any_things.constants import BAODING_BALL_RADIUS
 from rotate_any_things.direct.base_env import DirectEnv, DirectEnvCfg
 from rotate_any_things.tasks.rotate_multi.env_cfg import _pair_box
 from rotate_any_things.tasks.rotate_multi.mdp.actions import _warmup_steps
+from rotate_any_things.tasks.rotate_multi.mdp.ball_pair import quat_apply_wxyz
 from rotate_any_things.tasks.rotate_multi.mdp.events import (
+    PALM_FACE_LOCAL_Y,
     RandomObjectImpulseADR,
+    _canonical_anchor_mask,
+    _sample_haar_so3_quat,
+    _sample_scaled_so3_quat,
+    _sample_yaw_tilt_so3_quat,
     baoding_adr_step,
     init_rand_curriculum_step,
     reset_joints_rest_noise,
@@ -49,6 +57,7 @@ from rotate_any_things.tasks.rotate_multi.mdp.workspace_box import (
     BoxReport,
     WorkspaceBox,
     evaluate_task_box,
+    task_frame_state,
 )
 
 _HISTORY_LEN: int = 3
@@ -58,9 +67,47 @@ _ADR_MODEL_FIELDS: tuple[str, ...] = (
     "body_ipos",
     "body_inertia",
     "body_iquat",
+    "body_subtreemass",
+    "body_invweight0",
+    "dof_invweight0",
     "actuator_gainprm",
     "actuator_biasprm",
 )
+
+
+@wp.kernel
+def _substep_delay_apply_kernel(
+    processed_actions: wp.array2d(dtype=wp.float32),
+    delay_buf: wp.array3d(dtype=wp.float32),
+    delay_substeps: wp.array(dtype=wp.int64),
+    episode_lengths: wp.array(dtype=wp.int64),
+    hold_pose: wp.array2d(dtype=wp.float32),
+    encoder_bias: wp.array2d(dtype=wp.float32),
+    ctrl_action_cols: wp.array(dtype=wp.int32),
+    ctrl_target_joint_ids: wp.array(dtype=wp.int32),
+    sim_ctrl: wp.array2d(dtype=wp.float32),
+    delay_head: int,
+    delay_capacity: int,
+    effective_warmup: int,
+) -> None:
+    """Fuse latency ring-buffer update, warmup hold, encoder bias, and ctrl write.
+
+    `_actuated_joint_ids` is sorted by joint ID while `sim.data.ctrl` is ordered
+    by `actuator_trnid` (joints 4/6/8/12/17 are permuted). `ctrl_action_cols` and
+    `ctrl_target_joint_ids` map each `ctrl_id` to its exact action column and joint.
+    """
+    env_id, ctrl_id = wp.tid()
+    action_col = ctrl_action_cols[ctrl_id]
+    joint_id = ctrl_target_joint_ids[ctrl_id]
+    delay_buf[env_id, delay_head, action_col] = processed_actions[env_id, action_col]
+    delay_steps = int(delay_substeps[env_id])
+    read_idx = delay_head - delay_steps
+    if read_idx < 0:
+        read_idx += delay_capacity
+    cmd = delay_buf[env_id, read_idx, action_col]
+    if effective_warmup > 0 and int(episode_lengths[env_id]) < effective_warmup:
+        cmd = hold_pose[env_id, action_col]
+    sim_ctrl[env_id, ctrl_id] = cmd - encoder_bias[env_id, joint_id]
 
 
 @dataclass(frozen=True)
@@ -538,6 +585,238 @@ class RotatePairDirectEnv(DirectEnv):
         self._has_substep_hook: bool = self._max_delay_substeps > 0
         self.action_manager: _ActionManagerShim = _ActionManagerShim(self)
 
+        # Verify exact 1-to-1 BuiltinPositionActuator ctrl mapping for Warp substep kernel.
+        self._use_warp_substep: bool = False
+        self._ctrl_action_cols: torch.Tensor | None = None
+        self._ctrl_target_joint_ids: torch.Tensor | None = None
+        if (
+            self._has_substep_hook
+            and len(self._robot.actuators) > 0
+            and len(self._robot._custom_actuators) == 0
+            and all(
+                isinstance(act, BuiltinPositionActuator) for act in self._robot.actuators
+            )
+            and len(self._robot._builtin_group._delayed_groups) == 0
+        ):
+            joint_to_col: dict[int, int] = {
+                int(j_id): col for col, j_id in enumerate(act_ids_list)
+            }
+            ctrl_to_joint: dict[int, int] = {}
+            for act in self._robot.actuators:
+                ctrl_ids_for_actuator: list[int] = act.global_ctrl_ids.tolist()
+                target_joint_ids_for_actuator: list[int] = act.target_ids.tolist()
+                for ctrl_id, joint_id in zip(
+                    ctrl_ids_for_actuator, target_joint_ids_for_actuator
+                ):
+                    ctrl_to_joint[int(ctrl_id)] = int(joint_id)
+            if (
+                len(ctrl_to_joint) == self._num_actions
+                and set(ctrl_to_joint.keys()) == set(range(self._num_actions))
+                and all(j in joint_to_col for j in ctrl_to_joint.values())
+                and int(self.sim.data.ctrl.shape[1]) == self._num_actions
+            ):
+                # Map actuator-ordered ctrl indices back to joint-sorted action columns.
+                ctrl_action_col_list: list[int] = [
+                    joint_to_col[ctrl_to_joint[c]] for c in range(self._num_actions)
+                ]
+                ctrl_joint_id_list: list[int] = [
+                    ctrl_to_joint[c] for c in range(self._num_actions)
+                ]
+                self._ctrl_action_cols = torch.tensor(
+                    ctrl_action_col_list, device=self.device, dtype=torch.int32
+                )
+                self._ctrl_target_joint_ids = torch.tensor(
+                    ctrl_joint_id_list, device=self.device, dtype=torch.int32
+                )
+                self._wp_processed_actions: Any = wp.from_torch(self._processed_actions)
+                self._wp_delay_buf: Any = wp.from_torch(self._delay_buf)
+                self._wp_delay_substeps: Any = wp.from_torch(self._delay_substeps)
+                self._wp_ep_len: Any = wp.from_torch(self.episode_length_buf)
+                self._wp_warmup_hold_pos: Any = wp.from_torch(self._warmup_hold_pos)
+                self._wp_default_actuated_pos: Any = wp.from_torch(
+                    self._default_actuated_pos
+                )
+                self._wp_encoder_bias: Any = wp.from_torch(self._robot.data.encoder_bias)
+                self._wp_ctrl_action_cols: Any = wp.from_torch(self._ctrl_action_cols)
+                self._wp_ctrl_target_joint_ids: Any = wp.from_torch(
+                    self._ctrl_target_joint_ids
+                )
+                self._wp_sim_ctrl: Any = wp.from_torch(self.sim.data.ctrl)
+                self._use_warp_substep = True
+                self._substep_writes_sim_directly = True
+
+        # Pre-cache palm body index and per-env rest pose: wrist joints are not
+        # perturbed by reset_joints_rest_noise, so caching avoids redundant full
+        # sim.forward() calls and prevents float32 LSB drift on mesh contacts.
+        palm_ids: list[int]
+        palm_ids, _ = self._robot.find_bodies(".*palm")
+        if len(palm_ids) != 1:
+            raise ValueError(
+                f"RotatePairDirectEnv: expected one robot0:palm body, got {palm_ids}"
+            )
+        self._palm_body_id: int = int(palm_ids[0])
+        self._palm_rest_cached: bool = False
+        self._palm_rest_pos_w: torch.Tensor = torch.zeros(
+            (self.num_envs, 3), device=self.device, dtype=torch.float32
+        )
+        self._palm_rest_quat_w: torch.Tensor = torch.zeros(
+            (self.num_envs, 4), device=self.device, dtype=torch.float32
+        )
+        self._support_verts_tensors: list[torch.Tensor] | None = (
+            [
+                torch.tensor(verts, device=self.device, dtype=torch.float32)
+                for verts in self.cfg.pair_support_verts
+            ]
+            if self.cfg.pair_support_verts is not None
+            else None
+        )
+        self._extents_tensors: list[torch.Tensor] | None = (
+            [
+                torch.tensor(
+                    [
+                        float(ext[0]),
+                        float(ext[1]),
+                        float(ext[2]) if len(ext) >= 3 else float(ext[1]),
+                    ],
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                for ext in self.cfg.pair_extents
+            ]
+            if self.cfg.pair_extents is not None
+            else None
+        )
+
+        # Pre-resolve ADR entity IDs and default slices once to skip regex
+        # matching, 4x4 Cholesky/eigh, and global mjwarp.set_const on every reset.
+        self._adr_closed_form_ready: bool = False
+        if not self.cfg.play and self.cfg.enable_adr:
+            hand_cfg: SceneEntityCfg = SceneEntityCfg(
+                "robot", geom_names=("robot0:C_.*",)
+            )
+            hand_cfg.resolve(self.scene)
+            hand_local_geom_ids: list[int] = (
+                list(range(self._robot.num_geoms))
+                if isinstance(hand_cfg.geom_ids, slice)
+                else list(hand_cfg.geom_ids)
+            )
+            self._adr_hand_geom_ids: torch.Tensor = self._robot.indexing.geom_ids[
+                torch.tensor(hand_local_geom_ids, device=self.device, dtype=torch.long)
+            ]
+
+            obj_geom_ids_list: list[torch.Tensor] = []
+            obj_body_ids_list: list[int] = []
+            obj_free_dof_starts: list[int] = []
+            obj_default_friction_list: list[torch.Tensor] = []
+            obj_default_mass_list: list[torch.Tensor] = []
+            obj_default_ipos_list: list[torch.Tensor] = []
+            obj_default_inertia_list: list[torch.Tensor] = []
+            obj_default_iquat_list: list[torch.Tensor] = []
+            obj_default_iquat_conj_list: list[torch.Tensor] = []
+            def_fric_all: torch.Tensor = self.sim.get_default_field("geom_friction")
+            def_mass_all: torch.Tensor = self.sim.get_default_field("body_mass")
+            def_ipos_all: torch.Tensor = self.sim.get_default_field("body_ipos")
+            def_inertia_all: torch.Tensor = self.sim.get_default_field("body_inertia")
+            def_iquat_all: torch.Tensor = self.sim.get_default_field("body_iquat")
+            def_gain_all: torch.Tensor = self.sim.get_default_field("actuator_gainprm")
+            def_bias_all: torch.Tensor = self.sim.get_default_field("actuator_biasprm")
+            self._adr_def_hand_fric: torch.Tensor = def_fric_all[
+                self._adr_hand_geom_ids
+            ].clone()
+
+            all_free_single: bool = True
+            for obj_name in self._object_names:
+                obj_ent: Entity = self.scene[obj_name]
+                obj_geom_cfg: SceneEntityCfg = SceneEntityCfg(
+                    obj_name, geom_names=("object_geom",)
+                )
+                obj_geom_cfg.resolve(self.scene)
+                obj_local_geom_ids: list[int] = (
+                    list(range(obj_ent.num_geoms))
+                    if isinstance(obj_geom_cfg.geom_ids, slice)
+                    else list(obj_geom_cfg.geom_ids)
+                )
+                obj_global_geom_ids: torch.Tensor = obj_ent.indexing.geom_ids[
+                    torch.tensor(obj_local_geom_ids, device=self.device, dtype=torch.long)
+                ]
+                obj_body_cfg: SceneEntityCfg = SceneEntityCfg(
+                    obj_name, body_names=("object",)
+                )
+                obj_body_cfg.resolve(self.scene)
+                obj_local_body_ids: list[int] = (
+                    list(range(obj_ent.num_bodies))
+                    if isinstance(obj_body_cfg.body_ids, slice)
+                    else list(obj_body_cfg.body_ids)
+                )
+                if (
+                    len(obj_local_body_ids) != 1
+                    or int(obj_ent.indexing.free_joint_v_adr.numel()) != 6
+                ):
+                    all_free_single = False
+                    break
+                body_id: int = int(obj_ent.indexing.body_ids[obj_local_body_ids[0]].item())
+                free_dof_start: int = int(obj_ent.indexing.free_joint_v_adr[0].item())
+                default_iquat: torch.Tensor = def_iquat_all[body_id].clone()
+                obj_geom_ids_list.append(obj_global_geom_ids)
+                obj_body_ids_list.append(body_id)
+                obj_free_dof_starts.append(free_dof_start)
+                obj_default_friction_list.append(def_fric_all[obj_global_geom_ids].clone())
+                obj_default_mass_list.append(def_mass_all[body_id].clone())
+                obj_default_ipos_list.append(def_ipos_all[body_id].clone())
+                obj_default_inertia_list.append(def_inertia_all[body_id].clone())
+                obj_default_iquat_list.append(default_iquat)
+                obj_default_iquat_conj_list.append(
+                    quat_conjugate(default_iquat.unsqueeze(0)).squeeze(0)
+                )
+
+            all_builtin_pos: bool = all(
+                isinstance(act, BuiltinPositionActuator) for act in self._robot.actuators
+            )
+            has_expanded_const: bool = (
+                int(self.sim.model.body_subtreemass.shape[0]) == self.num_envs
+                and int(self.sim.model.body_subtreemass.stride(0)) > 0
+                and int(self.sim.model.body_invweight0.shape[0]) == self.num_envs
+                and int(self.sim.model.body_invweight0.stride(0)) > 0
+                and int(self.sim.model.dof_invweight0.shape[0]) == self.num_envs
+                and int(self.sim.model.dof_invweight0.stride(0)) > 0
+            )
+            if all_free_single and all_builtin_pos and has_expanded_const:
+                ctrl_ids_list: list[int] = []
+                for act in self._robot.actuators:
+                    ctrl_ids_list.extend(int(c) for c in act.global_ctrl_ids.tolist())
+                self._adr_act_ctrl_ids: torch.Tensor = torch.tensor(
+                    ctrl_ids_list, device=self.device, dtype=torch.long
+                )
+                self._adr_def_gain0: torch.Tensor = def_gain_all[
+                    self._adr_act_ctrl_ids, 0
+                ].clone()
+                self._adr_def_bias1: torch.Tensor = def_bias_all[
+                    self._adr_act_ctrl_ids, 1
+                ].clone()
+                self._adr_def_bias2: torch.Tensor = def_bias_all[
+                    self._adr_act_ctrl_ids, 2
+                ].clone()
+                jnt_local: list[int] = (
+                    list(range(self._robot.num_joints))
+                    if isinstance(self._reset_robot_cfg.joint_ids, slice)
+                    else list(self._reset_robot_cfg.joint_ids)
+                )
+                self._adr_jnt_ids: torch.Tensor = torch.tensor(
+                    jnt_local, device=self.device, dtype=torch.long
+                )
+                self._adr_obj_geom_ids: list[torch.Tensor] = obj_geom_ids_list
+                self._adr_obj_body_ids: list[int] = obj_body_ids_list
+                self._adr_obj_free_dof_starts: list[int] = obj_free_dof_starts
+                self._adr_def_obj_fric: list[torch.Tensor] = obj_default_friction_list
+                self._adr_def_obj_mass: list[torch.Tensor] = obj_default_mass_list
+                self._adr_def_obj_ipos: list[torch.Tensor] = obj_default_ipos_list
+                self._adr_def_obj_inertia: list[torch.Tensor] = obj_default_inertia_list
+                self._adr_def_obj_iquat: list[torch.Tensor] = obj_default_iquat_list
+                self._adr_def_obj_iquat_conj: list[torch.Tensor] = (
+                    obj_default_iquat_conj_list
+                )
+                self._adr_closed_form_ready = True
+
         # Unified 3-frame observation history buffers [B, 3, D] (oldest -> newest).
         self._hist_initialized: bool = False
         self._pending_hist_reset_ids: torch.Tensor | None = None
@@ -665,6 +944,396 @@ class RotatePairDirectEnv(DirectEnv):
         )
         self._delay_substeps[idx] = sampled
 
+    def _reset_objects_on_palm(self, env_ids: torch.Tensor) -> None:
+        """Place both objects using the cached rest palm pose without calling ``sim.forward()``."""
+        n: int = int(len(env_ids))
+        if n == 0:
+            return
+        palm_p: torch.Tensor = self._palm_rest_pos_w[env_ids]
+        palm_q: torch.Tensor = self._palm_rest_quat_w[env_ids]
+
+        clearance: float = 0.001
+        center_x: float = 0.0
+        center_z: float = self._reset_center_z
+        pair_gap: float = 0.002
+        pair_axis_noise: float = 0.001
+        plane_noise: float = 0.00375
+        contact_radius: float = self._reset_contact_radius
+        random_orientation: bool = bool(self.cfg.random_orientation)
+        scale_orient: bool = bool(self.cfg.scale_reset_by_init_rand_level)
+        yaw_tilt_curriculum: bool = bool(self.cfg.yaw_tilt_curriculum)
+        min_tilt_cap_frac: float = float(self.cfg.min_tilt_cap_frac)
+        default_orient_level: float = float(self.cfg.default_orient_level)
+        canonical_anchor_frac: float = float(self.cfg.canonical_anchor_frac)
+        pair_center_x_noise: float = float(self.cfg.pair_center_x_noise)
+        pair_center_z_noise: float = float(self.cfg.pair_center_z_noise)
+
+        base: torch.Tensor = torch.zeros((n, 3), device=self.device, dtype=torch.float32)
+        base[:, 0] = center_x
+        base[:, 1] = PALM_FACE_LOCAL_Y - (contact_radius + clearance)
+        base[:, 2] = center_z
+
+        center_scale: float = (
+            max(0.0, min(1.0, float(getattr(self, "_init_rand_level", 0.0))))
+            if scale_orient
+            else 1.0
+        )
+        anchor_center: torch.Tensor = (
+            _canonical_anchor_mask(env_ids, canonical_anchor_frac)
+            if (
+                scale_orient
+                and canonical_anchor_frac > 0.0
+                and 0.0 < center_scale < 1.0
+            )
+            else torch.zeros(n, dtype=torch.bool, device=self.device)
+        )
+        if center_scale > 0.0 and pair_center_x_noise > 0.0:
+            dx_pair: torch.Tensor = (
+                (torch.rand(n, device=self.device) * 2.0 - 1.0)
+                * pair_center_x_noise
+                * center_scale
+            )
+            base[:, 0] = base[:, 0] + torch.where(
+                anchor_center, torch.zeros_like(dx_pair), dx_pair
+            )
+        if center_scale > 0.0 and pair_center_z_noise > 0.0:
+            dz_pair: torch.Tensor = (
+                (torch.rand(n, device=self.device) * 2.0 - 1.0)
+                * pair_center_z_noise
+                * center_scale
+            )
+            base[:, 2] = base[:, 2] + torch.where(
+                anchor_center, torch.zeros_like(dz_pair), dz_pair
+            )
+        half_pair: float = contact_radius + 0.5 * pair_gap
+
+        locs: list[torch.Tensor] = []
+        objs: tuple[Entity, Entity] = (self._obj1, self._obj2)
+        for index, obj in enumerate(objs):
+            state: torch.Tensor = obj.data.default_root_state[env_ids].clone()
+            loc: torch.Tensor = base.clone()
+            if random_orientation:
+                if scale_orient:
+                    orient_level: float = max(
+                        0.0,
+                        min(
+                            1.0,
+                            float(getattr(self, "_init_rand_level", default_orient_level)),
+                        ),
+                    )
+                    if yaw_tilt_curriculum:
+                        q_upright_local: torch.Tensor = quat_mul(
+                            quat_conjugate(palm_q), state[:, 3:7]
+                        )
+                        q_delta_local: torch.Tensor = _sample_yaw_tilt_so3_quat(
+                            n,
+                            orient_level,
+                            self.device,
+                            state.dtype,
+                            min_cap_frac=min_tilt_cap_frac,
+                        )
+                        if canonical_anchor_frac > 0.0 and 0.0 < orient_level < 1.0:
+                            anchor_yt: torch.Tensor = _canonical_anchor_mask(
+                                env_ids, canonical_anchor_frac
+                            ).unsqueeze(-1)
+                            q_anchor_local: torch.Tensor = _sample_yaw_tilt_so3_quat(
+                                n,
+                                0.0,
+                                self.device,
+                                state.dtype,
+                                min_cap_frac=min_tilt_cap_frac,
+                            )
+                            q_delta_local = torch.where(
+                                anchor_yt, q_anchor_local, q_delta_local
+                            )
+                        q_local: torch.Tensor = quat_mul(q_delta_local, q_upright_local)
+                        q_world: torch.Tensor = quat_mul(palm_q, q_local)
+                    else:
+                        q_delta: torch.Tensor = _sample_scaled_so3_quat(
+                            n, orient_level, self.device, state.dtype
+                        )
+                        if canonical_anchor_frac > 0.0 and orient_level > 0.0:
+                            anchor_m: torch.Tensor = _canonical_anchor_mask(
+                                env_ids, canonical_anchor_frac
+                            ).unsqueeze(-1)
+                            q_id_anchor: torch.Tensor = torch.zeros_like(q_delta)
+                            q_id_anchor[:, 0] = 1.0
+                            q_delta = torch.where(anchor_m, q_id_anchor, q_delta)
+                        q_world = quat_mul(q_delta, state[:, 3:7])
+                        q_local = quat_mul(quat_conjugate(palm_q), q_world)
+                else:
+                    q_local = _sample_haar_so3_quat(n, self.device, state.dtype)
+                    q_world = quat_mul(palm_q, q_local)
+
+                rot_local: torch.Tensor = matrix_from_quat(q_local)
+                if self._support_verts_tensors is not None:
+                    sv: torch.Tensor = self._support_verts_tensors[index]
+                    half_norm_t: torch.Tensor = (
+                        (rot_local[:, 1, :] @ sv.T).max(dim=-1).values.clamp(min=0.0)
+                    )
+                    loc[:, 1] = PALM_FACE_LOCAL_Y - (half_norm_t + clearance)
+                    sign_r: float = -1.0 if index == 0 else 1.0
+                    inward_dir: torch.Tensor = -sign_r * rot_local[:, 0, :]
+                    half_pair_t: torch.Tensor = (
+                        (inward_dir @ sv.T).max(dim=-1).values.clamp(min=0.0)
+                    )
+                    loc[:, 0] += sign_r * (half_pair_t + 0.5 * pair_gap)
+                elif self._extents_tensors is not None:
+                    ext_vec: torch.Tensor = self._extents_tensors[index]
+                    sq_ext: torch.Tensor = ext_vec * ext_vec
+                    l2_pair_t: torch.Tensor = torch.sqrt(
+                        (rot_local[:, 0, :] ** 2 * sq_ext).sum(dim=-1)
+                    )
+                    l1_pair_t: torch.Tensor = (
+                        rot_local[:, 0, :].abs() * ext_vec
+                    ).sum(dim=-1)
+                    half_pair_t = torch.maximum(l2_pair_t, 0.90 * l1_pair_t)
+                    l2_norm_t: torch.Tensor = torch.sqrt(
+                        (rot_local[:, 1, :] ** 2 * sq_ext).sum(dim=-1)
+                    )
+                    l1_norm_t: torch.Tensor = (
+                        rot_local[:, 1, :].abs() * ext_vec
+                    ).sum(dim=-1)
+                    if scale_orient and (not yaw_tilt_curriculum):
+                        blended_norm_t: torch.Tensor = l2_norm_t + center_scale * (
+                            l1_norm_t - l2_norm_t
+                        )
+                        half_norm_t = torch.where(
+                            anchor_center, l2_norm_t, blended_norm_t
+                        )
+                    else:
+                        half_norm_t = l1_norm_t
+                    loc[:, 1] = PALM_FACE_LOCAL_Y - (half_norm_t + clearance)
+                    sign_r = -1.0 if index == 0 else 1.0
+                    loc[:, 0] += sign_r * (half_pair_t + 0.5 * pair_gap)
+                else:
+                    sign_r = -1.0 if index == 0 else 1.0
+                    loc[:, 0] += sign_r * half_pair
+                state[:, 3:7] = q_world
+            elif self._extents_tensors is not None:
+                ext_vec = self._extents_tensors[index]
+                loc[:, 1] = PALM_FACE_LOCAL_Y - (float(ext_vec[2].item()) + clearance)
+                sign: float = -1.0 if index == 0 else 1.0
+                loc[:, 0] += sign * (float(ext_vec[0].item()) + 0.5 * pair_gap)
+            else:
+                sign = -1.0 if index == 0 else 1.0
+                loc[:, 0] += sign * half_pair
+
+            if pair_axis_noise > 0.0:
+                loc[:, 0] += (
+                    torch.rand(n, device=self.device) * 2.0 - 1.0
+                ) * pair_axis_noise
+            if plane_noise > 0.0:
+                loc[:, 2] += (
+                    torch.rand(n, device=self.device) * 2.0 - 1.0
+                ) * plane_noise
+            state[:, :3] = palm_p + quat_apply_wxyz(palm_q, loc)
+            state[:, 7:] = 0.0
+            obj.write_root_state_to_sim(state, env_ids=env_ids)
+            locs.append(loc)
+
+        # Compute task frame directly from placed palm-frame positions so we skip
+        # the redundant full-batch sim.forward() that capture_task_frame() triggers.
+        loc0: torch.Tensor = locs[0]
+        loc1: torch.Tensor = locs[1]
+        pair_center: torch.Tensor = 0.5 * (loc0 + loc1)
+        pair_vector: torch.Tensor = loc1 - loc0
+        pair_axis: torch.Tensor = pair_vector / torch.linalg.norm(
+            pair_vector, dim=-1, keepdim=True
+        ).clamp(min=1e-9)
+        frame_state: Any = task_frame_state(self)
+        frame_state.center[env_ids] = pair_center
+        frame_state.pair_axis[env_ids] = pair_axis
+        frame_state.armed[env_ids] = False
+
+    def _apply_adr(self, env_ids: torch.Tensor) -> None:
+        """Apply 8-group ADR using exact closed-form inertia and per-world constants.
+
+        Because ADR sets stretch/shear parameters (`d`, `s`) to zero, Rucker & Wensing
+        pseudo-inertia reduces exactly to `m' = e^(2*alpha)*m`, `I' = e^(2*alpha)*I`,
+        `ipos' = ipos + t`, `iquat' = iquat`. We also update expanded free-body
+        constants directly using MuJoCo's parallel-axis diagonal at the body origin
+        (matching float64 `mj_setConst` while avoiding `mjwarp.set_const` broadcasting
+        world 0 across all environments).
+        """
+        n: int = int(len(env_ids))
+        if n == 0:
+            return
+        cur_step: int = int(self.common_step_counter)
+        upd_interval: int = int(self.cfg.adr_update_interval_steps)
+        last_upd_step: int = int(getattr(self, "_baoding_adr_last_step", -upd_interval))
+        cur_level: float = float(self._baoding_adr_level)
+
+        if cur_step - last_upd_step >= upd_interval:
+            self._baoding_adr_last_step = cur_step
+            gate_level: int = int(self._swap_cycle.curriculum_level)
+            ema_phases: float = float(self._swap_cycle.ema_phases)
+            live_mean: float = float(self._swap_cycle.phase_total.float().mean().item())
+            live_phases: float = max(ema_phases, live_mean)
+            init_rand_lvl: float = float(getattr(self, "_init_rand_level", 0.0))
+            min_init_lvl: float = float(self.cfg.adr_min_init_rand_level)
+            init_rand_ready: bool = (
+                min_init_lvl <= 0.0 or init_rand_lvl >= min_init_lvl - 1e-6
+            )
+            if (
+                gate_level >= int(self.cfg.adr_min_gate_level)
+                and live_phases >= float(self.cfg.adr_advance_phases)
+                and init_rand_ready
+            ):
+                cur_level = min(
+                    float(self.cfg.adr_max_level), cur_level + float(self.cfg.adr_step_delta)
+                )
+            elif cur_level > 0.0 and live_phases < float(self.cfg.adr_retreat_phases):
+                cur_level = max(0.0, cur_level - float(self.cfg.adr_step_delta))
+            self._baoding_adr_level = cur_level
+            hi_delay: int = int(round(max(0, self._max_delay_substeps) * cur_level))
+            self.set_delay_range(0, hi_delay, resample=False)
+
+        if cur_level <= 0.0:
+            return
+
+        env_row_ids: torch.Tensor = env_ids[:, None]
+        fric_lo: float = 1.0 - 0.28 * cur_level
+        fric_span: float = (1.0 + 0.25 * cur_level) - fric_lo
+        alpha_lo: float = -0.112 * cur_level
+        alpha_span: float = (0.150 * cur_level) - alpha_lo
+        com_lo: float = -0.0015 * cur_level
+        com_span: float = (0.0015 * cur_level) - com_lo
+        kp_lo: float = 1.0 - 0.10 * cur_level
+        kp_span: float = (1.0 + 0.10 * cur_level) - kp_lo
+        kd_lo: float = 1.0 - 0.12 * cur_level
+        kd_span: float = (1.0 + 0.15 * cur_level) - kd_lo
+        bias_lo: float = -0.012 * cur_level
+        bias_span: float = (0.012 * cur_level) - bias_lo
+
+        # 1. Hand geom friction (axes 0, 1, 2).
+        hand_geom_ids: torch.Tensor = self._adr_hand_geom_ids
+        hand_scale: torch.Tensor = fric_lo + fric_span * torch.rand(
+            (n, int(hand_geom_ids.numel()), 3), device=self.device, dtype=torch.float32
+        )
+        self.sim.model.geom_friction[env_row_ids, hand_geom_ids] = (
+            self._adr_def_hand_fric.unsqueeze(0) * hand_scale
+        )
+
+        # 2. Both objects: geom friction, closed-form inertia, and per-world constants.
+        has_expanded_subtreemass: bool = (
+            int(self.sim.model.body_subtreemass.shape[0]) == self.num_envs
+        )
+        has_expanded_body_invweight0: bool = (
+            int(self.sim.model.body_invweight0.shape[0]) == self.num_envs
+        )
+        has_expanded_dof_invweight0: bool = (
+            int(self.sim.model.dof_invweight0.shape[0]) == self.num_envs
+        )
+        for idx in range(2):
+            obj_geom_ids: torch.Tensor = self._adr_obj_geom_ids[idx]
+            obj_scale: torch.Tensor = fric_lo + fric_span * torch.rand(
+                (n, int(obj_geom_ids.numel()), 3), device=self.device, dtype=torch.float32
+            )
+            self.sim.model.geom_friction[env_row_ids, obj_geom_ids] = (
+                self._adr_def_obj_fric[idx].unsqueeze(0) * obj_scale
+            )
+
+            body_id: int = self._adr_obj_body_ids[idx]
+            dof_start: int = self._adr_obj_free_dof_starts[idx]
+            alpha: torch.Tensor = alpha_lo + alpha_span * torch.rand(
+                (n,), device=self.device, dtype=torch.float32
+            )
+            mass_scale: torch.Tensor = torch.exp(2.0 * alpha)
+            t_shift: torch.Tensor = com_lo + com_span * torch.rand(
+                (n, 3), device=self.device, dtype=torch.float32
+            )
+            new_mass: torch.Tensor = self._adr_def_obj_mass[idx] * mass_scale
+            new_inertia: torch.Tensor = (
+                self._adr_def_obj_inertia[idx].unsqueeze(0) * mass_scale.unsqueeze(-1)
+            )
+            new_ipos: torch.Tensor = self._adr_def_obj_ipos[idx].unsqueeze(0) + t_shift
+            def_iquat: torch.Tensor = (
+                self._adr_def_obj_iquat[idx].unsqueeze(0).expand(n, 4)
+            )
+
+            self.sim.model.body_mass[env_ids, body_id] = new_mass
+            self.sim.model.body_inertia[env_ids, body_id] = new_inertia
+            self.sim.model.body_ipos[env_ids, body_id] = new_ipos
+            self.sim.model.body_iquat[env_ids, body_id] = def_iquat
+
+            if has_expanded_subtreemass:
+                self.sim.model.body_subtreemass[env_ids, body_id] = new_mass
+            if has_expanded_body_invweight0 or has_expanded_dof_invweight0:
+                inv_mass: torch.Tensor = 1.0 / new_mass
+                iquat_conj: torch.Tensor = (
+                    self._adr_def_obj_iquat_conj[idx].unsqueeze(0).expand(n, 4)
+                )
+                ipos_in_inertia_frame: torch.Tensor = quat_apply_wxyz(
+                    iquat_conj, new_ipos
+                )
+                tx2: torch.Tensor = (
+                    ipos_in_inertia_frame[:, 0] * ipos_in_inertia_frame[:, 0]
+                )
+                ty2: torch.Tensor = (
+                    ipos_in_inertia_frame[:, 1] * ipos_in_inertia_frame[:, 1]
+                )
+                tz2: torch.Tensor = (
+                    ipos_in_inertia_frame[:, 2] * ipos_in_inertia_frame[:, 2]
+                )
+                offset_sq_yz: torch.Tensor = ty2 + tz2
+                offset_sq_xz: torch.Tensor = tx2 + tz2
+                offset_sq_xy: torch.Tensor = tx2 + ty2
+                origin_inertia_x: torch.Tensor = new_inertia[:, 0] + new_mass * offset_sq_yz
+                origin_inertia_y: torch.Tensor = new_inertia[:, 1] + new_mass * offset_sq_xz
+                origin_inertia_z: torch.Tensor = new_inertia[:, 2] + new_mass * offset_sq_xy
+                inv_origin_inertia_x: torch.Tensor = 1.0 / origin_inertia_x
+                inv_origin_inertia_y: torch.Tensor = 1.0 / origin_inertia_y
+                inv_origin_inertia_z: torch.Tensor = 1.0 / origin_inertia_z
+                mean_rot_invweight: torch.Tensor = (
+                    inv_origin_inertia_x + inv_origin_inertia_y + inv_origin_inertia_z
+                ) * (1.0 / 3.0)
+                if has_expanded_body_invweight0:
+                    rotational_trans_coupling: torch.Tensor = (
+                        offset_sq_yz * inv_origin_inertia_x
+                        + offset_sq_xz * inv_origin_inertia_y
+                        + offset_sq_xy * inv_origin_inertia_z
+                    ) * (1.0 / 3.0)
+                    self.sim.model.body_invweight0[env_ids, body_id, 0] = (
+                        inv_mass + rotational_trans_coupling
+                    )
+                    self.sim.model.body_invweight0[env_ids, body_id, 1] = (
+                        mean_rot_invweight
+                    )
+                if has_expanded_dof_invweight0:
+                    self.sim.model.dof_invweight0[
+                        env_ids, dof_start : dof_start + 3
+                    ] = inv_mass.unsqueeze(-1)
+                    self.sim.model.dof_invweight0[
+                        env_ids, dof_start + 3 : dof_start + 6
+                    ] = mean_rot_invweight.unsqueeze(-1)
+
+        # 3. BuiltinPositionActuator PD gains.
+        ctrl_ids: torch.Tensor = self._adr_act_ctrl_ids
+        n_ctrl: int = int(ctrl_ids.numel())
+        kp_scales: torch.Tensor = kp_lo + kp_span * torch.rand(
+            (n, n_ctrl), device=self.device, dtype=torch.float32
+        )
+        kd_scales: torch.Tensor = kd_lo + kd_span * torch.rand(
+            (n, n_ctrl), device=self.device, dtype=torch.float32
+        )
+        self.sim.model.actuator_gainprm[env_row_ids, ctrl_ids, 0] = (
+            self._adr_def_gain0.unsqueeze(0) * kp_scales
+        )
+        self.sim.model.actuator_biasprm[env_row_ids, ctrl_ids, 1] = (
+            self._adr_def_bias1.unsqueeze(0) * kp_scales
+        )
+        self.sim.model.actuator_biasprm[env_row_ids, ctrl_ids, 2] = (
+            self._adr_def_bias2.unsqueeze(0) * kd_scales
+        )
+
+        # 4. Encoder bias.
+        jnt_ids: torch.Tensor = self._adr_jnt_ids
+        encoder_biases: torch.Tensor = bias_lo + bias_span * torch.rand(
+            (n, int(jnt_ids.numel())), device=self.device, dtype=torch.float32
+        )
+        self._robot.data.encoder_bias[env_row_ids, jnt_ids] = encoder_biases
+
     def _initialize_episode(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
             return
@@ -695,42 +1364,78 @@ class RotatePairDirectEnv(DirectEnv):
             canonical_anchor_frac=self.cfg.canonical_anchor_frac,
             asset_cfg=self._reset_robot_cfg,
         )
-        reset_objects_on_palm(
-            self,  # type: ignore[arg-type]
-            env_ids,
-            object_names=self._object_names,
-            clearance=0.001,
-            center_x=0.0,
-            center_z=self._reset_center_z,
-            pair_gap=0.002,
-            pair_axis_noise=0.001,
-            plane_noise=0.00375,
-            contact_radius=self._reset_contact_radius,
-            extents=self.cfg.pair_extents,
-            support_vertices=self.cfg.pair_support_verts,
-            random_orientation=self.cfg.random_orientation,
-            scale_by_init_rand_level=self.cfg.scale_reset_by_init_rand_level,
-            orient_scale_by_init_rand_level=self.cfg.scale_reset_by_init_rand_level,
-            yaw_tilt_curriculum=self.cfg.yaw_tilt_curriculum,
-            min_tilt_cap_frac=self.cfg.min_tilt_cap_frac,
-            default_orient_level=self.cfg.default_orient_level,
-            canonical_anchor_frac=self.cfg.canonical_anchor_frac,
-            pair_center_x_noise=self.cfg.pair_center_x_noise,
-            pair_center_z_noise=self.cfg.pair_center_z_noise,
-        )
-        if not self.cfg.play and self.cfg.enable_adr:
-            baoding_adr_step(
+        if not self._palm_rest_cached:
+            self.scene.write_data_to_sim()
+            self.sim.forward()
+            if len(env_ids) == self.num_envs:
+                self._palm_rest_pos_w.copy_(
+                    self._robot.data.body_link_pos_w[:, self._palm_body_id]
+                )
+                self._palm_rest_quat_w.copy_(
+                    self._robot.data.body_link_quat_w[:, self._palm_body_id]
+                )
+            else:
+                ref_id: torch.Tensor = env_ids[0]
+                rel_p: torch.Tensor = (
+                    self._robot.data.body_link_pos_w[ref_id, self._palm_body_id]
+                    - self.scene.env_origins[ref_id]
+                )
+                ref_q: torch.Tensor = self._robot.data.body_link_quat_w[
+                    ref_id, self._palm_body_id
+                ]
+                self._palm_rest_pos_w.copy_(
+                    self.scene.env_origins + rel_p.unsqueeze(0)
+                )
+                self._palm_rest_quat_w.copy_(ref_q.unsqueeze(0).expand(self.num_envs, 4))
+                self._palm_rest_pos_w[env_ids] = self._robot.data.body_link_pos_w[
+                    env_ids, self._palm_body_id
+                ]
+                self._palm_rest_quat_w[env_ids] = self._robot.data.body_link_quat_w[
+                    env_ids, self._palm_body_id
+                ]
+            self._palm_rest_cached = True
+        if self._palm_rest_cached:
+            self._reset_objects_on_palm(env_ids)
+        else:
+            reset_objects_on_palm(
                 self,  # type: ignore[arg-type]
                 env_ids,
-                min_gate_level=self.cfg.adr_min_gate_level,
-                advance_phases=self.cfg.adr_advance_phases,
-                retreat_phases=self.cfg.adr_retreat_phases,
-                step_delta=self.cfg.adr_step_delta,
-                max_level=self.cfg.adr_max_level,
-                max_delay_substeps=self._max_delay_substeps,
-                adr_update_interval_steps=self.cfg.adr_update_interval_steps,
-                min_init_rand_level=self.cfg.adr_min_init_rand_level,
+                object_names=self._object_names,
+                clearance=0.001,
+                center_x=0.0,
+                center_z=self._reset_center_z,
+                pair_gap=0.002,
+                pair_axis_noise=0.001,
+                plane_noise=0.00375,
+                contact_radius=self._reset_contact_radius,
+                extents=self.cfg.pair_extents,
+                support_vertices=self.cfg.pair_support_verts,
+                random_orientation=self.cfg.random_orientation,
+                scale_by_init_rand_level=self.cfg.scale_reset_by_init_rand_level,
+                orient_scale_by_init_rand_level=self.cfg.scale_reset_by_init_rand_level,
+                yaw_tilt_curriculum=self.cfg.yaw_tilt_curriculum,
+                min_tilt_cap_frac=self.cfg.min_tilt_cap_frac,
+                default_orient_level=self.cfg.default_orient_level,
+                canonical_anchor_frac=self.cfg.canonical_anchor_frac,
+                pair_center_x_noise=self.cfg.pair_center_x_noise,
+                pair_center_z_noise=self.cfg.pair_center_z_noise,
             )
+        if not self.cfg.play and self.cfg.enable_adr:
+            if self._adr_closed_form_ready:
+                self._apply_adr(env_ids)
+            else:
+                baoding_adr_step(
+                    self,  # type: ignore[arg-type]
+                    env_ids,
+                    min_gate_level=self.cfg.adr_min_gate_level,
+                    advance_phases=self.cfg.adr_advance_phases,
+                    retreat_phases=self.cfg.adr_retreat_phases,
+                    step_delta=self.cfg.adr_step_delta,
+                    max_level=self.cfg.adr_max_level,
+                    max_delay_substeps=self._max_delay_substeps,
+                    adr_update_interval_steps=self.cfg.adr_update_interval_steps,
+                    min_init_rand_level=self.cfg.adr_min_init_rand_level,
+                )
         if self._impulse_adr is not None:
             self._impulse_adr.reset(env_ids)
 
@@ -764,17 +1469,16 @@ class RotatePairDirectEnv(DirectEnv):
         self._raw_actions.copy_(actions)
 
         if self._hold_reset_pose_in_warmup:
+            # Always run torch.where(..., out=...) on GPU: removes the per-step
+            # `.any()` host sync and preserves buffer pointers cached by Warp.
             at_start: torch.Tensor = (self.episode_length_buf == 0).unsqueeze(-1)
-            if bool(at_start.any()):
-                cur_q: torch.Tensor = torch.clamp(
-                    self._robot.data.joint_pos[:, self._actuated_joint_ids],
-                    self._lower_limits,
-                    self._upper_limits,
-                )
-                self._warmup_hold_pos = torch.where(
-                    at_start, cur_q, self._warmup_hold_pos
-                )
-                self._prev_target = torch.where(at_start, cur_q, self._prev_target)
+            cur_q: torch.Tensor = torch.clamp(
+                self._robot.data.joint_pos[:, self._actuated_joint_ids],
+                self._lower_limits,
+                self._upper_limits,
+            )
+            torch.where(at_start, cur_q, self._warmup_hold_pos, out=self._warmup_hold_pos)
+            torch.where(at_start, cur_q, self._prev_target, out=self._prev_target)
 
         clamped: torch.Tensor = torch.clamp(actions, -1.0, 1.0)
         raw_target: torch.Tensor = torch.clamp(
@@ -806,15 +1510,44 @@ class RotatePairDirectEnv(DirectEnv):
     def _substep_hook(self, substep: int) -> None:
         del substep
         self._delay_head = (self._delay_head + 1) % self._delay_cap
+        effective_warmup: int = self._effective_warmup_steps()
+        if self._use_warp_substep:
+            wp_hold: Any = (
+                self._wp_warmup_hold_pos
+                if self._hold_reset_pose_in_warmup
+                else self._wp_default_actuated_pos
+            )
+            wp.launch(
+                _substep_delay_apply_kernel,
+                dim=(self.num_envs, self._num_actions),
+                inputs=[
+                    self._wp_processed_actions,
+                    self._wp_delay_buf,
+                    self._wp_delay_substeps,
+                    self._wp_ep_len,
+                    wp_hold,
+                    self._wp_encoder_bias,
+                    self._wp_ctrl_action_cols,
+                    self._wp_ctrl_target_joint_ids,
+                    self._wp_sim_ctrl,
+                    int(self._delay_head),
+                    int(self._delay_cap),
+                    int(effective_warmup),
+                ],
+                device=self.device,
+                stream=wp.stream_from_torch(torch.cuda.current_stream(self.device)),
+            )
+            return
         self._delay_buf[:, self._delay_head, :] = self._processed_actions
         read_idx: torch.Tensor = (
             self._delay_head - self._delay_substeps
         ) % self._delay_cap
         delayed_target: torch.Tensor = self._delay_buf[self._env_arange, read_idx, :]
-        eff_wu: int = self._effective_warmup_steps()
         cmd_target: torch.Tensor
-        if eff_wu > 0:
-            in_warmup: torch.Tensor = (self.episode_length_buf < eff_wu).unsqueeze(-1)
+        if effective_warmup > 0:
+            in_warmup: torch.Tensor = (
+                self.episode_length_buf < effective_warmup
+            ).unsqueeze(-1)
             hold_pose: torch.Tensor = (
                 self._warmup_hold_pos
                 if self._hold_reset_pose_in_warmup

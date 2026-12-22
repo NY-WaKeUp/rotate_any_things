@@ -18,6 +18,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.utils.tensorboard import SummaryWriter
 import tyro
+import warp as wp
 
 from rotate_any_things.direct import (
     DirectEnv,
@@ -41,9 +42,44 @@ __all__ = [
     "run_ppo",
     "train_async",
     "train_ddp",
+    "train_single_gpu_async",
     "train_sync",
     "update_adaptive_lr",
 ]
+
+
+@wp.kernel
+def _compute_gae_kernel(
+    rewards: wp.array2d(dtype=wp.float32),
+    dones: wp.array2d(dtype=wp.uint8),
+    time_outs: wp.array2d(dtype=wp.uint8),
+    values: wp.array2d(dtype=wp.float32),
+    last_values: wp.array(dtype=wp.float32),
+    advantages: wp.array2d(dtype=wp.float32),
+    returns: wp.array2d(dtype=wp.float32),
+    horizon: int,
+    gamma: float,
+    tau: float,
+    reward_scale: float,
+    value_bootstrap: int,
+) -> None:
+    env_id = wp.tid()
+    last_gae = float(0.0)
+    next_val = last_values[env_id]
+    for k in range(horizon):
+        t = horizon - 1 - k
+        v = values[t, env_id]
+        r = rewards[t, env_id] * reward_scale
+        if value_bootstrap != 0 and time_outs[t, env_id] != wp.uint8(0):
+            r = r + gamma * v
+        mask = float(1.0)
+        if dones[t, env_id] != wp.uint8(0):
+            mask = float(0.0)
+        delta = r + gamma * next_val * mask - v
+        last_gae = delta + gamma * tau * mask * last_gae
+        advantages[t, env_id] = last_gae
+        returns[t, env_id] = last_gae + v
+        next_val = v
 
 
 # =============================================================================
@@ -74,9 +110,11 @@ class PPOConfig:
     target_kl_stop: float = 0.0
 
     # Execution mode
-    mode: Literal["sync", "ddp", "async"] = "sync"
+    mode: Literal["sync", "ddp", "async", "single_gpu_async"] = "sync"
     device: str = "cuda:0"
     learner_device: str = "cuda:1"
+    use_bf16: bool = False
+    compile_ppo: bool = False
 
     # PPO hyperparameters (aligned with rl_games_cfg.py)
     max_epochs: int = 5000
@@ -506,29 +544,62 @@ def compute_gae_from_tensors(
     horizon: int = int(rewards.shape[0])
     num_envs: int = int(rewards.shape[1])
 
-    shaped_rewards: torch.Tensor = rewards * float(reward_scale)
-    if value_bootstrap:
-        # Matches rl_games: auto-reset overwrites next_obs on time_out, so bootstrap with V(s_t).
-        shaped_rewards = shaped_rewards + float(gamma) * values * time_outs.to(
-            rewards.dtype
+    if rewards.is_cuda and rewards.dtype == torch.float32 and rewards.is_contiguous():
+        # Ensure Warp is initialized when called standalone (e.g. unit tests).
+        wp.init()
+        advantages: torch.Tensor = torch.empty_like(rewards)
+        returns: torch.Tensor = torch.empty_like(rewards)
+        dones_uint8: torch.Tensor = dones.to(torch.uint8).contiguous()
+        time_outs_uint8: torch.Tensor = time_outs.to(torch.uint8).contiguous()
+        last_values_contig: torch.Tensor = last_values.to(torch.float32).contiguous()
+        values_contig: torch.Tensor = values.to(torch.float32).contiguous()
+        warp_stream: Any = wp.stream_from_torch(
+            torch.cuda.current_stream(rewards.device)
         )
-
-    advantages: torch.Tensor = torch.zeros_like(rewards)
-    last_gae: torch.Tensor = torch.zeros(
-        num_envs, device=rewards.device, dtype=rewards.dtype
-    )
-    not_done: torch.Tensor = (~dones).to(rewards.dtype)
-
-    for t in reversed(range(horizon)):
-        next_val: torch.Tensor = last_values if t == horizon - 1 else values[t + 1]
-        mask: torch.Tensor = not_done[t]
-        delta: torch.Tensor = (
-            shaped_rewards[t] + float(gamma) * next_val * mask - values[t]
+        wp.launch(
+            _compute_gae_kernel,
+            dim=num_envs,
+            inputs=[
+                wp.from_torch(rewards),
+                wp.from_torch(dones_uint8),
+                wp.from_torch(time_outs_uint8),
+                wp.from_torch(values_contig),
+                wp.from_torch(last_values_contig),
+                wp.from_torch(advantages),
+                wp.from_torch(returns),
+                horizon,
+                float(gamma),
+                float(tau),
+                float(reward_scale),
+                1 if value_bootstrap else 0,
+            ],
+            device=str(rewards.device),
+            stream=warp_stream,
         )
-        last_gae = delta + float(gamma) * float(tau) * mask * last_gae
-        advantages[t] = last_gae
+    else:
+        shaped_rewards: torch.Tensor = rewards * float(reward_scale)
+        if value_bootstrap:
+            # Matches rl_games: auto-reset overwrites next_obs on time_out, so bootstrap with V(s_t).
+            shaped_rewards = shaped_rewards + float(gamma) * values * time_outs.to(
+                rewards.dtype
+            )
 
-    returns: torch.Tensor = advantages + values
+        advantages = torch.zeros_like(rewards)
+        last_gae: torch.Tensor = torch.zeros(
+            num_envs, device=rewards.device, dtype=rewards.dtype
+        )
+        not_done: torch.Tensor = (~dones).to(rewards.dtype)
+
+        for t in reversed(range(horizon)):
+            next_val: torch.Tensor = last_values if t == horizon - 1 else values[t + 1]
+            mask: torch.Tensor = not_done[t]
+            delta: torch.Tensor = (
+                shaped_rewards[t] + float(gamma) * next_val * mask - values[t]
+            )
+            last_gae = delta + float(gamma) * float(tau) * mask * last_gae
+            advantages[t] = last_gae
+
+        returns = advantages + values
     total: int = horizon * num_envs
     return RolloutBatch(
         actor_obs=actor_obs.reshape(total, -1),
@@ -824,12 +895,22 @@ def ppo_update_step(
     mb_size: int = min(int(cfg.minibatch_size), total_samples)
     device: torch.device = batch.actor_obs.device
 
-    actor_loss_acc: float = 0.0
-    critic_loss_acc: float = 0.0
-    kl_acc: float = 0.0
-    clip_frac_acc: float = 0.0
-    is_ratio_max: float = 1.0
+    # Accumulate scalar diagnostics on GPU and sync only once per mini-epoch / update
+    # instead of calling `.item()` on every minibatch.
+    actor_loss_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
+    critic_loss_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
+    kl_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
+    clip_frac_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
+    max_is_ratio: torch.Tensor = torch.ones((), device=device, dtype=torch.float32)
     n_updates: int = 0
+    use_amp_bf16: bool = bool(cfg.use_bf16 and actor_obs_clipped.is_cuda)
+    eval_fn: Any = model.evaluate
+    if cfg.compile_ppo and actor_obs_clipped.is_cuda:
+        compiled_eval: Any = getattr(model, "_compiled_evaluate", None)
+        if compiled_eval is None:
+            compiled_eval = torch.compile(model.evaluate)
+            setattr(model, "_compiled_evaluate", compiled_eval)
+        eval_fn = compiled_eval
 
     actor_params: list[nn.Parameter] = model.actor_parameters()
     critic_params: list[nn.Parameter] = model.critic_parameters()
@@ -857,7 +938,7 @@ def ppo_update_step(
             if fixed_order is None
             else fixed_order
         )
-        mini_ep_kl: float = 0.0
+        mini_ep_kl_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
         mini_ep_batches: int = 0
         for start in range(0, total_samples, mb_size):
             end: int = min(start + mb_size, total_samples)
@@ -881,13 +962,24 @@ def ppo_update_step(
             aux_val_norm: torch.Tensor
             mu: torch.Tensor
             sigma: torch.Tensor
-            new_lp, entropy, val_norm, aux_val_norm, mu, sigma = model.evaluate(
-                mb_actor_obs, mb_critic_obs, mb_actions, clip_obs=cfg.clip_obs
-            )
+            with torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=use_amp_bf16
+            ):
+                new_lp, entropy, val_norm, aux_val_norm, mu, sigma = eval_fn(
+                    mb_actor_obs, mb_critic_obs, mb_actions, clip_obs=cfg.clip_obs
+                )
 
-            log_ratio: torch.Tensor = torch.clamp(new_lp - mb_old_lp, -20.0, 20.0)
+            # Cast autocast outputs back to FP32 before ratio/KL/loss math for stability.
+            new_log_probs: torch.Tensor = new_lp.float()
+            entropy_fp32: torch.Tensor = entropy.float()
+            value_norm: torch.Tensor = val_norm.float()
+            aux_value_norm: torch.Tensor = aux_val_norm.float()
+            action_mean: torch.Tensor = mu.float()
+            action_std: torch.Tensor = sigma.float()
+
+            log_ratio: torch.Tensor = torch.clamp(new_log_probs - mb_old_lp, -20.0, 20.0)
             ratio: torch.Tensor = torch.exp(log_ratio)
-            is_ratio_max = max(is_ratio_max, float(ratio.detach().max().item()))
+            max_is_ratio = torch.maximum(max_is_ratio, ratio.detach().max())
 
             if policy_lag > 0 and cfg.is_ratio_clip > 0.0:
                 raw_r: torch.Tensor = ratio.detach()
@@ -906,15 +998,15 @@ def ppo_update_step(
             policy_loss: torch.Tensor = -torch.minimum(surr1, surr2).mean()
 
             soft_bound: float = 1.1
-            mu_high: torch.Tensor = torch.clamp(mu - soft_bound, min=0.0)
-            mu_low: torch.Tensor = torch.clamp(-mu - soft_bound, min=0.0)
+            mu_high: torch.Tensor = torch.clamp(action_mean - soft_bound, min=0.0)
+            mu_low: torch.Tensor = torch.clamp(-action_mean - soft_bound, min=0.0)
             bounds_loss: torch.Tensor = (
                 (mu_high * mu_high + mu_low * mu_low).sum(dim=-1).mean()
             )
             aux_term: torch.Tensor
             if cfg.use_aux_value:
                 aux_c_loss: torch.Tensor = _value_loss(
-                    aux_val_norm,
+                    aux_value_norm,
                     mb_old_val_norm,
                     mb_ret_norm,
                     cfg.e_clip,
@@ -927,10 +1019,10 @@ def ppo_update_step(
                 policy_loss
                 + aux_term
                 + float(cfg.bounds_loss_coef) * bounds_loss
-                - float(cfg.entropy_coef) * entropy.mean()
+                - float(cfg.entropy_coef) * entropy_fp32.mean()
             )
             critic_loss: torch.Tensor = _value_loss(
-                val_norm,
+                value_norm,
                 mb_old_val_norm,
                 mb_ret_norm,
                 cfg.e_clip,
@@ -955,35 +1047,35 @@ def ppo_update_step(
             critic_opt.step()
 
             with torch.no_grad():
-                c1: torch.Tensor = torch.log(mb_old_sigma / sigma + 1e-5)
-                c2: torch.Tensor = (sigma.pow(2) + (mb_old_mu - mu).pow(2)) / (
-                    2.0 * (mb_old_sigma.pow(2) + 1e-5)
-                )
+                c1: torch.Tensor = torch.log(mb_old_sigma / action_std + 1e-5)
+                c2: torch.Tensor = (
+                    action_std.pow(2) + (mb_old_mu - action_mean).pow(2)
+                ) / (2.0 * (mb_old_sigma.pow(2) + 1e-5))
                 kl_tensor: torch.Tensor = (c1 + c2 - 0.5).sum(dim=-1).mean()
-                kl_val: float = float(kl_tensor.item())
-                if ddp and dist.is_initialized():
-                    kl_buf: torch.Tensor = torch.tensor(kl_val, device=device)
-                    dist.all_reduce(kl_buf, op=dist.ReduceOp.SUM)
-                    kl_val = float(kl_buf.item()) / float(dist.get_world_size())
-
-                cur_mus[idx] = mu.detach()
-                cur_sigmas[idx] = sigma.detach()
-
-                clip_frac: float = float(
-                    ((ratio - 1.0).abs() > cfg.e_clip).to(torch.float32).mean().item()
+                cur_mus[idx] = action_mean.detach()
+                cur_sigmas[idx] = action_std.detach()
+                clip_frac: torch.Tensor = (
+                    ((ratio - 1.0).abs() > cfg.e_clip).to(torch.float32).mean()
                 )
+                actor_loss_sum.add_(actor_loss.detach())
+                critic_loss_sum.add_(critic_loss.detach())
+                kl_sum.add_(kl_tensor)
+                mini_ep_kl_sum.add_(kl_tensor)
+                clip_frac_sum.add_(clip_frac)
 
-            actor_loss_acc += float(actor_loss.item())
-            critic_loss_acc += float(critic_loss.item())
-            kl_acc += kl_val
-            mini_ep_kl += kl_val
-            clip_frac_acc += clip_frac
             n_updates += 1
             mini_ep_batches += 1
 
-        avg_mini_ep_kl: float = (
-            mini_ep_kl / float(mini_ep_batches) if mini_ep_batches > 0 else 0.0
-        )
+        avg_mini_ep_kl: float = 0.0
+        if mini_ep_batches > 0 and (
+            cfg.adaptive_lr or cfg.target_kl_stop > 0.0 or ddp
+        ):
+            mini_ep_kl_val: float = float(mini_ep_kl_sum.item())
+            if ddp and dist.is_initialized():
+                kl_buf: torch.Tensor = torch.tensor(mini_ep_kl_val, device=device)
+                dist.all_reduce(kl_buf, op=dist.ReduceOp.SUM)
+                mini_ep_kl_val = float(kl_buf.item()) / float(dist.get_world_size())
+            avg_mini_ep_kl = mini_ep_kl_val / float(mini_ep_batches)
         if cfg.adaptive_lr and mini_ep_batches > 0 and (policy_lag == 0 or mini_ep > 0):
             update_adaptive_lr(actor_opt, avg_mini_ep_kl, cfg.kl_threshold)
         if (
@@ -994,15 +1086,26 @@ def ppo_update_step(
             break
 
     denom: float = float(max(n_updates, 1))
+    stats_vec: torch.Tensor = torch.stack(
+        [
+            actor_loss_sum / denom,
+            critic_loss_sum / denom,
+            kl_sum / denom,
+            clip_frac_sum / denom,
+            max_is_ratio,
+            torch.exp(model.log_std.detach()).mean(),
+        ]
+    ).cpu()
+    stats_list: list[float] = [float(v) for v in stats_vec.tolist()]
     return {
-        "actor_loss": actor_loss_acc / denom,
-        "critic_loss": critic_loss_acc / denom,
-        "approx_kl": kl_acc / denom,
+        "actor_loss": stats_list[0],
+        "critic_loss": stats_list[1],
+        "approx_kl": stats_list[2],
         "lr": float(actor_opt.param_groups[0]["lr"]),
-        "clip_frac": clip_frac_acc / denom,
-        "sigma_mean": float(torch.exp(model.log_std.detach()).mean().item()),
+        "clip_frac": stats_list[3],
+        "sigma_mean": stats_list[5],
         "policy_lag": float(policy_lag),
-        "is_ratio_max": is_ratio_max,
+        "is_ratio_max": stats_list[4],
     }
 
 
@@ -1023,7 +1126,11 @@ def _log_tb(
 
 
 class _EpisodeTracker:
-    """Track rolling episode return, length, phases/success, and fall rate."""
+    """Track rolling episode stats on GPU and transfer to CPU only in ``flush()``.
+
+    Accumulating completed-episode sums on device eliminates 8 GPU->CPU sync
+    stalls per epoch during rollout collection.
+    """
 
     def __init__(
         self, num_envs: int, device: str | torch.device, window: int = 200
@@ -1035,11 +1142,25 @@ class _EpisodeTracker:
         self._ep_len: torch.Tensor = torch.zeros(
             num_envs, device=dev, dtype=torch.int32
         )
+        self._done_count: torch.Tensor = torch.zeros((), device=dev, dtype=torch.int64)
+        self._done_return_sum: torch.Tensor = torch.zeros(
+            (), device=dev, dtype=torch.float32
+        )
+        self._done_length_sum: torch.Tensor = torch.zeros(
+            (), device=dev, dtype=torch.float32
+        )
+        self._done_fall_sum: torch.Tensor = torch.zeros(
+            (), device=dev, dtype=torch.float32
+        )
+        self._done_success_sum: torch.Tensor = torch.zeros(
+            (), device=dev, dtype=torch.float32
+        )
         self._ret_hist: deque[float] = deque(maxlen=window)
         self._len_hist: deque[float] = deque(maxlen=window)
         self._phases_hist: deque[float] = deque(maxlen=window)
         self._fall_hist: deque[float] = deque(maxlen=window)
         self._succ_hist: deque[float] = deque(maxlen=window)
+        self._last_env: DirectEnv | None = None
         self.total_episodes: int = 0
 
     def update(
@@ -1049,45 +1170,67 @@ class _EpisodeTracker:
         truncated: torch.Tensor,
         env: DirectEnv,
     ) -> None:
+        self._last_env = env
         self._ep_ret.add_(rewards)
         self._ep_len.add_(1)
         dones: torch.Tensor = terminated | truncated
-        if bool(dones.any()):
-            done_ids: torch.Tensor = dones.nonzero(as_tuple=False).squeeze(-1)
-            n_done: int = int(len(done_ids))
+        done_mask: torch.Tensor = dones.to(torch.float32)
+        self._done_count.add_(dones.sum(dtype=torch.int64))
+        self._done_return_sum.add_((self._ep_ret * done_mask).sum())
+        self._done_length_sum.add_((self._ep_len.to(torch.float32) * done_mask).sum())
+        eval_info: dict[str, Any] = env.extras.get("eval", {})
+        fell_tensor: torch.Tensor | None = eval_info.get("objects_fell")
+        fall_source: torch.Tensor = (
+            fell_tensor.to(torch.float32)
+            if fell_tensor is not None
+            else terminated.to(torch.float32)
+        )
+        self._done_fall_sum.add_((fall_source * done_mask).sum())
+        success_tensor: torch.Tensor | None = eval_info.get("success")
+        if success_tensor is not None:
+            self._done_success_sum.add_((success_tensor.to(torch.float32) * done_mask).sum())
+        self._ep_ret.masked_fill_(dones, 0.0)
+        self._ep_len.masked_fill_(dones, 0)
+
+    def flush(self, env: DirectEnv | None = None) -> None:
+        """Sync accumulated GPU episode stats once (call only at log boundaries)."""
+        src_env: DirectEnv | None = env if env is not None else self._last_env
+        synced_stats: torch.Tensor = torch.stack(
+            [
+                self._done_count.to(torch.float32),
+                self._done_return_sum,
+                self._done_length_sum,
+                self._done_fall_sum,
+                self._done_success_sum,
+            ]
+        ).cpu()
+        vals: list[float] = [float(v) for v in synced_stats.tolist()]
+        n_done: int = int(round(vals[0]))
+        if n_done > 0:
+            denom: float = float(n_done)
             self.total_episodes += n_done
-            mean_ret: float = float(self._ep_ret[done_ids].mean().item())
-            mean_len: float = float(
-                self._ep_len[done_ids].to(torch.float32).mean().item()
+            self._ret_hist.append(vals[1] / denom)
+            self._len_hist.append(vals[2] / denom)
+            self._fall_hist.append(vals[3] / denom)
+            self._succ_hist.append(vals[4] / denom)
+            swap_cycle: Any = (
+                getattr(src_env, "_swap_cycle", None) if src_env is not None else None
             )
-            eval_info: dict[str, Any] = env.extras.get("eval", {})
-            fell_t: torch.Tensor | None = eval_info.get("objects_fell")
-            mean_fall: float = (
-                float(fell_t[done_ids].to(torch.float32).mean().item())
-                if fell_t is not None
-                else float(terminated[done_ids].to(torch.float32).mean().item())
-            )
-            succ_t: torch.Tensor | None = eval_info.get("success")
-            mean_succ: float = (
-                float(succ_t[done_ids].to(torch.float32).mean().item())
-                if succ_t is not None
-                else 0.0
-            )
-            self._ret_hist.append(mean_ret)
-            self._len_hist.append(mean_len)
-            self._fall_hist.append(mean_fall)
-            self._succ_hist.append(mean_succ)
-            swap_cycle: Any = getattr(env, "_swap_cycle", None)
             if swap_cycle is not None:
                 self._phases_hist.append(float(swap_cycle.ema_phases))
             else:
                 self._phases_hist.append(
                     sum(self._succ_hist) / float(len(self._succ_hist))
                 )
-            self._ep_ret[done_ids] = 0.0
-            self._ep_len[done_ids] = 0
+            self._done_count.zero_()
+            self._done_return_sum.zero_()
+            self._done_length_sum.zero_()
+            self._done_fall_sum.zero_()
+            self._done_success_sum.zero_()
 
-    def summary(self) -> dict[str, float]:
+    def summary(self, *, flush: bool = True) -> dict[str, float]:
+        if flush:
+            self.flush()
         if not self._ret_hist:
             return {
                 "ep_return": 0.0,
@@ -1318,17 +1461,35 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
     last_metrics: dict[str, float] = {}
     steps_per_epoch: int = cfg.num_envs * cfg.horizon_length
 
+    # Drain CUDA timing events only on log boundaries so epochs run back-to-back
+    # without per-epoch host-blocking torch.cuda.synchronize() stalls.
+    pending_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = []
+    use_cuda_events: bool = torch.device(cfg.device).type == "cuda"
+
     try:
         for epoch in range(1, cfg.max_epochs + 1):
-            torch.cuda.synchronize(cfg.device)
-            t_epoch0: float = time.perf_counter()
+            epoch_start_event: torch.cuda.Event | None = None
+            rollout_end_event: torch.cuda.Event | None = None
+            epoch_end_event: torch.cuda.Event | None = None
+            cpu_epoch_start: float = 0.0
+            cpu_rollout_end: float = 0.0
+            cpu_epoch_end: float = 0.0
+            if use_cuda_events:
+                epoch_start_event = torch.cuda.Event(enable_timing=True)
+                rollout_end_event = torch.cuda.Event(enable_timing=True)
+                epoch_end_event = torch.cuda.Event(enable_timing=True)
+                epoch_start_event.record()
+            else:
+                cpu_epoch_start = time.perf_counter()
 
             obs = _collect_rollout(env, model, buf, tracker, obs, cfg)
             last_values: torch.Tensor = model.value(
                 obs["critic"], clip_obs=cfg.clip_obs
             )
-            torch.cuda.synchronize(cfg.device)
-            t_roll_end: float = time.perf_counter()
+            if use_cuda_events and rollout_end_event is not None:
+                rollout_end_event.record()
+            else:
+                cpu_rollout_end = time.perf_counter()
 
             batch: RolloutBatch = buf.compute_gae(
                 last_values,
@@ -1341,34 +1502,81 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
             upd_stats: dict[str, float] = ppo_update_step(
                 model, actor_opt, critic_opt, batch, cfg, ddp=False, policy_lag=0
             )
-            torch.cuda.synchronize(cfg.device)
-            t_epoch1: float = time.perf_counter()
+            if (
+                use_cuda_events
+                and epoch_start_event is not None
+                and rollout_end_event is not None
+                and epoch_end_event is not None
+            ):
+                epoch_end_event.record()
+                pending_events.append(
+                    (epoch, epoch_start_event, rollout_end_event, epoch_end_event)
+                )
+            else:
+                cpu_epoch_end = time.perf_counter()
+                cpu_roll_ms: float = (cpu_rollout_end - cpu_epoch_start) * 1000.0
+                cpu_upd_ms: float = (cpu_epoch_end - cpu_rollout_end) * 1000.0
+                cpu_tot_ms: float = (cpu_epoch_end - cpu_epoch_start) * 1000.0
+                if epoch > 2 or cfg.max_epochs <= 3:
+                    rollout_ms_acc += cpu_roll_ms
+                    update_ms_acc += cpu_upd_ms
+                    total_ms_acc += cpu_tot_ms
+                    measured_epochs += 1
 
-            roll_ms: float = (t_roll_end - t_epoch0) * 1000.0
-            upd_ms: float = (t_epoch1 - t_roll_end) * 1000.0
-            tot_ms: float = (t_epoch1 - t_epoch0) * 1000.0
-            if epoch > 2 or cfg.max_epochs <= 3:
-                rollout_ms_acc += roll_ms
-                update_ms_acc += upd_ms
-                total_ms_acc += tot_ms
-                measured_epochs += 1
+            should_log: bool = (
+                epoch % cfg.log_interval == 0
+                or epoch == cfg.max_epochs
+                or epoch <= 3
+            )
+            if should_log and use_cuda_events and pending_events:
+                pending_events[-1][3].synchronize()
+                win_roll: float = 0.0
+                win_upd: float = 0.0
+                win_tot: float = 0.0
+                win_n: int = len(pending_events)
+                for logged_epoch, start_event, roll_event, end_event in pending_events:
+                    ep_roll_ms: float = float(start_event.elapsed_time(roll_event))
+                    ep_upd_ms: float = float(roll_event.elapsed_time(end_event))
+                    ep_tot_ms: float = float(start_event.elapsed_time(end_event))
+                    win_roll += ep_roll_ms
+                    win_upd += ep_upd_ms
+                    win_tot += ep_tot_ms
+                    if logged_epoch > 2 or cfg.max_epochs <= 3:
+                        rollout_ms_acc += ep_roll_ms
+                        update_ms_acc += ep_upd_ms
+                        total_ms_acc += ep_tot_ms
+                        measured_epochs += 1
+                pending_events.clear()
+                roll_ms: float = win_roll / float(win_n)
+                upd_ms: float = win_upd / float(win_n)
+                tot_ms: float = win_tot / float(win_n)
+            elif not use_cuda_events:
+                roll_ms = (cpu_rollout_end - cpu_epoch_start) * 1000.0
+                upd_ms = (cpu_epoch_end - cpu_rollout_end) * 1000.0
+                tot_ms = (cpu_epoch_end - cpu_epoch_start) * 1000.0
+            else:
+                roll_ms = 0.0
+                upd_ms = 0.0
+                tot_ms = 0.0
 
-            ep_stats: dict[str, float] = tracker.summary()
-            fps: float = steps_per_epoch / max(tot_ms / 1000.0, 1e-9)
-            last_metrics = {
-                **upd_stats,
-                **ep_stats,
-                "fps": fps,
-                "rollout_ms": roll_ms,
-                "update_ms": upd_ms,
-                "total_ms": tot_ms,
-                "curriculum_level": float(
-                    getattr(getattr(env, "_swap_cycle", None), "curriculum_level", 0.0)
-                ),
-                "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
-                "adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
-            }
             if epoch % cfg.log_interval == 0 or epoch == cfg.max_epochs:
+                ep_stats: dict[str, float] = tracker.summary(flush=True)
+                fps: float = steps_per_epoch / max(tot_ms / 1000.0, 1e-9)
+                last_metrics = {
+                    **upd_stats,
+                    **ep_stats,
+                    "fps": fps,
+                    "rollout_ms": roll_ms,
+                    "update_ms": upd_ms,
+                    "total_ms": tot_ms,
+                    "curriculum_level": float(
+                        getattr(
+                            getattr(env, "_swap_cycle", None), "curriculum_level", 0.0
+                        )
+                    ),
+                    "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
+                    "adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
+                }
                 metric_str: str = (
                     _format_task_metric(cfg, ep_stats)
                     if cfg.task == "push_cube"
@@ -1897,14 +2105,338 @@ def train_async(cfg: PPOConfig) -> dict[str, float]:
     return dict(result_queue.get())
 
 
+@torch.no_grad()
+def _sync_actor_in_vram(
+    dst: AsymmetricActorCritic, src: AsymmetricActorCritic
+) -> None:
+    """Copy actor weights and running obs stats directly inside GPU VRAM."""
+    for p_dst, p_src in zip(dst.actor_mlp.parameters(), src.actor_mlp.parameters()):
+        p_dst.copy_(p_src)
+    for p_dst, p_src in zip(dst.actor_mu.parameters(), src.actor_mu.parameters()):
+        p_dst.copy_(p_src)
+    dst.log_std.copy_(src.log_std)
+    for b_dst, b_src in zip(dst.actor_rms.buffers(), src.actor_rms.buffers()):
+        b_dst.copy_(b_src)
+
+
+def train_single_gpu_async(cfg: PPOConfig) -> dict[str, float]:
+    """Experimental single-GPU double-buffered 2-stream async PPO (lag=1).
+
+    Note: on RTX 4090 with 8192 envs and fast reset/ADR, mjwarp already keeps
+    SM utilization at ~87-90%, so overlapping PPO updates yields minimal gain at
+    adr=1.0 while lag=1 staleness hurts adaptive-LR stability. Prefer `sync`.
+    """
+    dev: torch.device = torch.device(cfg.device)
+    if dev.type != "cuda":
+        raise RuntimeError(f"single_gpu_async requires a CUDA device, got {cfg.device}")
+    torch.cuda.set_device(dev)
+    torch.manual_seed(cfg.seed)
+    torch.backends.cuda.matmul.allow_tf32 = bool(cfg.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(cfg.allow_tf32)
+
+    # Both streams must be explicit non-default streams so legacy stream 0 does
+    # not implicitly serialize CUDA kernels; wp.ScopedStream keeps mjwarp CUDA
+    # graph launches ordered with PyTorch ops on rollout_stream.
+    wp.init()
+    rollout_stream: torch.cuda.Stream = torch.cuda.Stream(device=dev)
+    update_stream: torch.cuda.Stream = torch.cuda.Stream(device=dev)
+    wp_rollout_stream: Any = wp.stream_from_torch(rollout_stream)
+
+    env: DirectEnv
+    model: AsymmetricActorCritic
+    with torch.cuda.stream(rollout_stream), wp.ScopedStream(wp_rollout_stream):
+        env, model = _build_env_and_model(cfg, device=cfg.device, seed=cfg.seed)
+        rollout_actor: AsymmetricActorCritic = _build_model_from_cfg(
+            model.actor_dim, model.critic_dim, model.action_dim, cfg, cfg.device
+        )
+        _sync_actor_in_vram(rollout_actor, model)
+        obs: dict[str, torch.Tensor]
+        obs, _ = env.reset(seed=cfg.seed)
+
+    actor_opt: torch.optim.Adam
+    critic_opt: torch.optim.Adam
+    actor_opt, critic_opt = _build_optimizers(model, cfg)
+
+    bufs: list[RolloutBuffer] = [
+        RolloutBuffer(
+            horizon=cfg.horizon_length,
+            num_envs=cfg.num_envs,
+            actor_dim=model.actor_dim,
+            critic_dim=model.critic_dim,
+            action_dim=model.action_dim,
+            device=cfg.device,
+        ),
+        RolloutBuffer(
+            horizon=cfg.horizon_length,
+            num_envs=cfg.num_envs,
+            actor_dim=model.actor_dim,
+            critic_dim=model.critic_dim,
+            action_dim=model.action_dim,
+            device=cfg.device,
+        ),
+    ]
+    next_critic_bufs: list[torch.Tensor] = [
+        torch.zeros((cfg.num_envs, model.critic_dim), device=dev, dtype=torch.float32),
+        torch.zeros((cfg.num_envs, model.critic_dim), device=dev, dtype=torch.float32),
+    ]
+    dummy_values: torch.Tensor = torch.zeros(
+        cfg.num_envs, device=dev, dtype=torch.float32
+    )
+    tracker: _EpisodeTracker = _EpisodeTracker(cfg.num_envs, dev)
+    out_dir: Path = Path(cfg.out_dir) / "single_gpu_async"
+    wb_run: Any = _init_wandb(cfg, total_envs=cfg.num_envs)
+    writer: SummaryWriter = SummaryWriter(log_dir=str(out_dir / "tb"))
+
+    steps_per_epoch: int = cfg.num_envs * cfg.horizon_length
+    roll_done_ev: list[torch.cuda.Event] = [
+        torch.cuda.Event(enable_timing=False),
+        torch.cuda.Event(enable_timing=False),
+    ]
+    upd_done_ev: torch.cuda.Event = torch.cuda.Event(enable_timing=False)
+    copy_done_ev: torch.cuda.Event = torch.cuda.Event(enable_timing=False)
+
+    def _run_update(
+        slot: int, version_idx: int, lag: int
+    ) -> tuple[dict[str, float], float]:
+        update_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        update_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(update_stream):
+            update_stream.wait_event(roll_done_ev[slot])
+            update_start_event.record(update_stream)
+            buf_slot: RolloutBuffer = bufs[slot]
+            horizon: int = buf_slot.horizon
+            num_envs: int = buf_slot.num_envs
+            values: torch.Tensor = model.value(
+                buf_slot.critic_obs.reshape(horizon * num_envs, -1),
+                clip_obs=cfg.clip_obs,
+            ).reshape(horizon, num_envs)
+            last_values: torch.Tensor = model.value(
+                next_critic_bufs[slot], clip_obs=cfg.clip_obs
+            )
+            batch: RolloutBatch = compute_gae_from_tensors(
+                actor_obs=buf_slot.actor_obs,
+                critic_obs=buf_slot.critic_obs,
+                actions=buf_slot.actions,
+                log_probs=buf_slot.log_probs,
+                rewards=buf_slot.rewards,
+                dones=buf_slot.dones,
+                time_outs=buf_slot.time_outs,
+                values=values,
+                last_values=last_values,
+                mus=buf_slot.mus,
+                sigmas=buf_slot.sigmas,
+                gamma=cfg.gamma,
+                tau=cfg.tau,
+                reward_scale=cfg.reward_scale,
+                value_bootstrap=cfg.value_bootstrap,
+                policy_version=version_idx,
+            )
+            stats: dict[str, float] = ppo_update_step(
+                model,
+                actor_opt,
+                critic_opt,
+                batch,
+                cfg,
+                ddp=False,
+                policy_lag=lag,
+            )
+            update_end_event.record(update_stream)
+            upd_done_ev.record(update_stream)
+        update_end_event.synchronize()
+        return stats, float(update_start_event.elapsed_time(update_end_event))
+
+    rollout_ms_acc: float = 0.0
+    update_ms_acc: float = 0.0
+    total_ms_acc: float = 0.0
+    measured_epochs: int = 0
+    last_metrics: dict[str, float] = {}
+    t_bench_start: float | None = None
+    upd_stats: dict[str, float] = {}
+
+    try:
+        # Epoch 1 initial rollout into slot 0 (policy v0, lag=0).
+        rollout_stream.synchronize()
+        init_rollout_start: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        init_rollout_end: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(rollout_stream), wp.ScopedStream(wp_rollout_stream):
+            init_rollout_start.record(rollout_stream)
+            obs = _collect_rollout(
+                env,
+                rollout_actor,
+                bufs[0],
+                tracker,
+                obs,
+                cfg,
+                async_actor_only=True,
+                dummy_values=dummy_values,
+            )
+            next_critic_bufs[0].copy_(obs["critic"])
+            init_rollout_end.record(rollout_stream)
+            roll_done_ev[0].record(rollout_stream)
+        rollout_stream.synchronize()
+        prev_roll_ms: float = float(init_rollout_start.elapsed_time(init_rollout_end))
+
+        for epoch in range(2, cfg.max_epochs + 1):
+            cur_slot: int = (epoch - 1) % 2
+            prev_slot: int = (epoch - 2) % 2
+            t_ep0: float = time.perf_counter()
+            if epoch == 3 or (cfg.max_epochs <= 3 and epoch == 2):
+                t_bench_start = t_ep0
+
+            # 1) Queue rollout on rollout_stream FIRST so physics runs concurrently with update_stream.
+            rollout_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+            rollout_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(rollout_stream), wp.ScopedStream(wp_rollout_stream):
+                rollout_start_event.record(rollout_stream)
+                obs = _collect_rollout(
+                    env,
+                    rollout_actor,
+                    bufs[cur_slot],
+                    tracker,
+                    obs,
+                    cfg,
+                    async_actor_only=True,
+                    dummy_values=dummy_values,
+                )
+                next_critic_bufs[cur_slot].copy_(obs["critic"])
+                rollout_end_event.record(rollout_stream)
+                roll_done_ev[cur_slot].record(rollout_stream)
+
+            # 2) Run PPO update on prev_slot on update_stream while GPU executes rollout_stream.
+            lag: int = 0 if epoch == 2 else 1
+            upd_ms: float
+            upd_stats, upd_ms = _run_update(prev_slot, epoch - 2, lag)
+
+            # 3) Barrier: wait for both streams before copying model -> rollout_actor in-VRAM.
+            rollout_stream.wait_event(upd_done_ev)
+            with torch.cuda.stream(rollout_stream):
+                _sync_actor_in_vram(rollout_actor, model)
+                copy_done_ev.record(rollout_stream)
+            update_stream.wait_event(copy_done_ev)
+            rollout_stream.synchronize()
+            t_ep1: float = time.perf_counter()
+
+            roll_ms: float = float(rollout_start_event.elapsed_time(rollout_end_event))
+            tot_ms: float = (t_ep1 - t_ep0) * 1000.0
+            if epoch > 2 or cfg.max_epochs <= 3:
+                rollout_ms_acc += roll_ms
+                update_ms_acc += upd_ms
+                total_ms_acc += tot_ms
+                measured_epochs += 1
+
+            completed_ep: int = epoch - 1
+            if completed_ep % cfg.log_interval == 0:
+                ep_stats: dict[str, float] = tracker.summary(flush=True)
+                fps: float = steps_per_epoch / max(tot_ms / 1000.0, 1e-9)
+                last_metrics = {
+                    **upd_stats,
+                    **ep_stats,
+                    "fps": fps,
+                    "rollout_ms": roll_ms,
+                    "update_ms": upd_ms,
+                    "total_ms": tot_ms,
+                    "curriculum_level": float(
+                        getattr(
+                            getattr(env, "_swap_cycle", None), "curriculum_level", 0.0
+                        )
+                    ),
+                    "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
+                    "adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
+                }
+                metric_str: str = (
+                    _format_task_metric(cfg, ep_stats)
+                    if cfg.task == "push_cube"
+                    else (
+                        f"ph={ep_stats['ema_phases']:.2f} "
+                        f"cur={last_metrics['curriculum_level']:.0f} "
+                        f"init={last_metrics['init_rand_level']:.2f} "
+                        f"adr={last_metrics['adr_level']:.2f} "
+                        f"fall={ep_stats['fall_rate']:.2f}"
+                    )
+                )
+                print(
+                    f"[1gpu_async ep {completed_ep:4d}/{cfg.max_epochs}] "
+                    f"fps={fps:,.0f} (roll={roll_ms:.1f}ms upd={upd_ms:.1f}ms wall={tot_ms:.1f}ms lag={lag}) "
+                    f"ret={ep_stats['ep_return']:.2f} len={ep_stats['ep_len']:.1f} "
+                    f"{metric_str} kl={upd_stats['approx_kl']:.4f} "
+                    f"lr={upd_stats['lr']:.2e} sig={upd_stats['sigma_mean']:.3f}",
+                    flush=True,
+                )
+                _log_tb(writer, last_metrics, completed_ep * steps_per_epoch)
+                if wb_run is not None:
+                    wb_run.log(last_metrics, step=completed_ep * steps_per_epoch)
+            if cfg.save_interval > 0 and completed_ep % cfg.save_interval == 0:
+                _save_checkpoint(out_dir, completed_ep, model, actor_opt, critic_opt)
+
+        # Final update on the last collected buffer.
+        last_slot: int = (cfg.max_epochs - 1) % 2
+        last_lag: int = 0 if cfg.max_epochs == 1 else 1
+        last_upd_ms: float
+        upd_stats, last_upd_ms = _run_update(last_slot, cfg.max_epochs - 1, last_lag)
+        update_stream.synchronize()
+        ep_stats = tracker.summary(flush=True)
+        n_meas: float = float(max(measured_epochs, 1))
+        avg_tot_ms: float = (
+            total_ms_acc / n_meas
+            if measured_epochs > 0
+            else prev_roll_ms + last_upd_ms
+        )
+        avg_fps: float = (
+            (measured_epochs * steps_per_epoch)
+            / max(time.perf_counter() - t_bench_start, 1e-9)
+            if t_bench_start is not None and measured_epochs > 0
+            else steps_per_epoch / max(avg_tot_ms / 1000.0, 1e-9)
+        )
+        last_metrics = {
+            **upd_stats,
+            **ep_stats,
+            "fps": avg_fps,
+            "avg_fps": steps_per_epoch / max(avg_tot_ms / 1000.0, 1e-9),
+            "avg_rollout_ms": rollout_ms_acc / n_meas if measured_epochs > 0 else prev_roll_ms,
+            "avg_update_ms": update_ms_acc / n_meas if measured_epochs > 0 else last_upd_ms,
+            "avg_total_ms": avg_tot_ms,
+            "curriculum_level": float(
+                getattr(getattr(env, "_swap_cycle", None), "curriculum_level", 0.0)
+            ),
+            "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
+            "adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
+        }
+        print(
+            f"[1gpu_async ep {cfg.max_epochs:4d}/{cfg.max_epochs}] "
+            f"avg_fps={last_metrics['avg_fps']:,.0f} "
+            f"(roll={last_metrics['avg_rollout_ms']:.1f}ms "
+            f"upd={last_metrics['avg_update_ms']:.1f}ms "
+            f"wall={last_metrics['avg_total_ms']:.1f}ms) "
+            f"ret={ep_stats['ep_return']:.2f} len={ep_stats['ep_len']:.1f} "
+            f"ph={ep_stats['ema_phases']:.2f} cur={last_metrics['curriculum_level']:.0f} "
+            f"init={last_metrics['init_rand_level']:.2f} adr={last_metrics['adr_level']:.2f} "
+            f"kl={upd_stats['approx_kl']:.4f} lr={upd_stats['lr']:.2e} "
+            f"sig={upd_stats['sigma_mean']:.3f}",
+            flush=True,
+        )
+        _log_tb(writer, last_metrics, cfg.max_epochs * steps_per_epoch)
+        if cfg.save_interval > 0 and cfg.max_epochs % cfg.save_interval == 0:
+            _save_checkpoint(out_dir, cfg.max_epochs, model, actor_opt, critic_opt)
+    finally:
+        rollout_stream.synchronize()
+        update_stream.synchronize()
+        env.close()
+        writer.close()
+        if wb_run is not None:
+            wb_run.finish()
+    return last_metrics
+
+
 def run_ppo(cfg: PPOConfig) -> dict[str, float]:
-    """Dispatch training to ``sync``, ``ddp``, or ``async`` mode."""
+    """Dispatch training to ``sync``, ``ddp``, ``async``, or ``single_gpu_async`` mode."""
     if cfg.mode == "sync":
         return train_sync(cfg)
     if cfg.mode == "ddp":
         return train_ddp(cfg)
     if cfg.mode == "async":
         return train_async(cfg)
+    if cfg.mode == "single_gpu_async":
+        return train_single_gpu_async(cfg)
     raise ValueError(f"Unsupported PPO mode: {cfg.mode!r}")
 
 
