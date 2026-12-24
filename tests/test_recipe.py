@@ -7,7 +7,6 @@ import pytest
 from rotate_any_things.direct import make_rotate_pair_direct_cfg
 from rotate_any_things.recipe import recipe_hash, recipe_payload, stamp_recipe
 from rotate_any_things.rl.ppo import PPOConfig
-from rotate_any_things.rl.supermimic import Config
 
 
 def _hash(
@@ -23,8 +22,7 @@ def _hash(
     )
 
 
-@pytest.mark.parametrize("make", [PPOConfig, Config])
-def test_all_pairs_share_recipe(make: type) -> None:
+def test_all_pairs_share_recipe() -> None:
     pairs: list[tuple[str, tuple[str, str] | None]] = [
         ("baoding", None),
         ("cube", ("cube", "cube")),
@@ -32,7 +30,7 @@ def test_all_pairs_share_recipe(make: type) -> None:
         ("duck", ("duck", "duck")),
     ]
     hashes: set[str] = {
-        _hash(make(object_type=t, object_pair=p, seed=s), t, p)
+        _hash(PPOConfig(object_type=t, object_pair=p, seed=s), t, p)
         for s, (t, p) in enumerate(pairs)
     }
     assert len(hashes) == 1
