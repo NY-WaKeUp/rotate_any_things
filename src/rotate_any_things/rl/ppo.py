@@ -25,10 +25,14 @@ from rotate_any_things.direct import (
     make_direct_env,
     make_push_cube_env,
 )
+from rotate_any_things.direct.multi_pair_env import MultiPairEnv, parse_pair
+from rotate_any_things.direct.rotate_pair_env import make_rotate_pair_direct_cfg
+from rotate_any_things.recipe import recipe_payload, stamp_recipe
 
 _DEFAULT_MLP_UNITS: tuple[int, ...] = (512, 512, 256, 128)
 _HALF_LOG_2PI: float = 0.5 * math.log(2.0 * math.pi)
 _HALF_LOG_2PI_E: float = 0.5 * math.log(2.0 * math.pi * math.e)
+_WARP_INITIALIZED: bool = False
 
 __all__ = [
     "AsymmetricActorCritic",
@@ -95,6 +99,13 @@ class PPOConfig:
     task: Literal["rotate_pair", "push_cube"] = "rotate_pair"
     object_type: str = "baoding"
     object_pair: tuple[str, str] | None = None
+    pairs: tuple[str, ...] = ()
+    """Train one policy on several pairs (e.g. baoding cube cylinder+cube); sync mode only."""
+    roa_hist_len: int = 30
+    roa_latent_dim: int = 8
+    roa_lambda_start_epoch: int = 2000
+    roa_lambda_end_epoch: int = 4000
+    """ROA regularization weight ramps linearly 0 -> 1 between these epochs."""
     num_envs: int = 8192
     seed: int = 42
     # Matches train_queue.sh / eval_baoding_30s.py baseline rest pose.
@@ -149,6 +160,7 @@ class PPOConfig:
     # Logging / checkpoints
     log_interval: int = 10
     save_interval: int = 500
+    resume: str | None = None
     out_dir: str = "runs/direct_ppo"
     wandb: bool = False
     wandb_project: str = "rotate_any_things"
@@ -338,6 +350,13 @@ class AsymmetricActorCritic(nn.Module):
         """Return trainable parameters updated by the central critic optimizer."""
         return list(self.critic_mlp.parameters())
 
+    def auxiliary_loss(
+        self, actor_obs: torch.Tensor, *, clip_obs: float = 5.0
+    ) -> torch.Tensor:
+        """Extra actor-side loss added to the PPO actor loss (none for the plain model)."""
+        del clip_obs
+        return actor_obs.new_zeros(())
+
     def _actor_params(
         self, actor_obs: torch.Tensor, *, clip_obs: float = 5.0
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -500,6 +519,158 @@ class AsymmetricActorCritic(nn.Module):
             self.actor_rms.load_state_dict(rms_state)
 
 
+class HistoryEncoder(nn.Module):
+    """HORA-style adaptation module: per-step MLP then three temporal 1D convolutions."""
+
+    def __init__(self, hist_len: int, frame_dim: int, latent_dim: int) -> None:
+        super().__init__()
+        self.hist_len: int = int(hist_len)
+        self.frame_dim: int = int(frame_dim)
+        self.frame_mlp: nn.Sequential = nn.Sequential(
+            nn.Linear(frame_dim, 32), nn.ELU(), nn.Linear(32, 32), nn.ELU()
+        )
+        self.temporal: nn.Sequential = nn.Sequential(
+            nn.Conv1d(32, 32, 9, stride=2), nn.ELU(),
+            nn.Conv1d(32, 32, 5), nn.ELU(),
+            nn.Conv1d(32, 32, 5), nn.ELU(),
+            nn.Flatten(),
+        )
+        flat_dim: int = int(self.temporal(torch.zeros(1, 32, hist_len)).shape[-1])
+        self.head: nn.Linear = nn.Linear(flat_dim, latent_dim)
+
+    def forward(self, history: torch.Tensor) -> torch.Tensor:
+        frames: torch.Tensor = self.frame_mlp(
+            history.reshape(-1, self.hist_len, self.frame_dim)
+        )
+        return self.head(self.temporal(frames.transpose(1, 2)))
+
+
+class RoaActorCritic(AsymmetricActorCritic):
+    """Single-stage Regularized Online Adaptation (Fu et al., CoRL 2022, arXiv:2210.10044).
+
+    Actor obs layout: ``[base | history (hist_len x frame_dim) | privileged descriptor]``.
+    The policy acts on ``[base, z]``: ``z = mu(e)`` while training, ``z = phi(history)`` when
+    ``deploy`` is set. Loss: ``lam * |z_mu - sg z_phi|^2 + |sg z_mu - z_phi|^2``.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_actor_dim: int,
+        hist_len: int,
+        frame_dim: int,
+        priv_dim: int,
+        latent_dim: int,
+        critic_dim: int,
+        action_dim: int,
+        hidden_units: tuple[int, ...] = _DEFAULT_MLP_UNITS,
+        activation: Literal["elu", "tanh"] = "elu",
+        init_mode: Literal["default", "orthogonal"] = "default",
+        normalize_obs: bool = True,
+        normalize_value: bool = True,
+    ) -> None:
+        self_kwargs: dict[str, Any] = {
+            "base_actor_dim": base_actor_dim, "hist_len": hist_len, "frame_dim": frame_dim,
+            "priv_dim": priv_dim, "latent_dim": latent_dim, "critic_dim": critic_dim,
+            "action_dim": action_dim, "hidden_units": tuple(hidden_units),
+            "activation": activation, "init_mode": init_mode,
+            "normalize_obs": normalize_obs, "normalize_value": normalize_value,
+        }
+        super().__init__(
+            actor_dim=base_actor_dim + latent_dim,
+            critic_dim=critic_dim,
+            action_dim=action_dim,
+            hidden_units=hidden_units,
+            activation=activation,
+            init_mode=init_mode,
+            normalize_obs=normalize_obs,
+            normalize_value=normalize_value,
+        )
+        self.init_kwargs: dict[str, Any] = self_kwargs
+        self.base_actor_dim: int = int(base_actor_dim)
+        self.hist_dim: int = int(hist_len * frame_dim)
+        self.actor_dim = self.base_actor_dim + self.hist_dim + int(priv_dim)
+        self.actor_rms = RunningMeanStd((self.actor_dim,))
+        self.priv_encoder: nn.Sequential = nn.Sequential(
+            nn.Linear(priv_dim, 64), nn.ELU(), nn.Linear(64, 64), nn.ELU(),
+            nn.Linear(64, latent_dim),
+        )
+        self.history_encoder: HistoryEncoder = HistoryEncoder(hist_len, frame_dim, latent_dim)
+        self.register_buffer("roa_lambda", torch.zeros(()))
+        self.deploy: bool = False
+
+    def actor_parameters(self) -> list[nn.Parameter]:
+        return [
+            *super().actor_parameters(),
+            *list(self.priv_encoder.parameters()),
+            *list(self.history_encoder.parameters()),
+        ]
+
+    def _split(
+        self, actor_obs: torch.Tensor, clip_obs: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        clipped: torch.Tensor = (
+            torch.clamp(actor_obs, -clip_obs, clip_obs) if clip_obs > 0.0 else actor_obs
+        )
+        normed: torch.Tensor = (
+            self.actor_rms.normalize(clipped, clip=clip_obs) if self.normalize_obs else clipped
+        )
+        priv_dim: int = normed.shape[-1] - self.base_actor_dim - self.hist_dim
+        return normed.split((self.base_actor_dim, self.hist_dim, priv_dim), dim=-1)
+
+    def _actor_feat(self, actor_obs: torch.Tensor, clip_obs: float) -> torch.Tensor:
+        base: torch.Tensor
+        hist: torch.Tensor
+        priv: torch.Tensor
+        base, hist, priv = self._split(actor_obs, clip_obs)
+        z: torch.Tensor = self.history_encoder(hist) if self.deploy else self.priv_encoder(priv)
+        return self.actor_mlp(torch.cat([base, z], dim=-1))
+
+    def _actor_params(
+        self, actor_obs: torch.Tensor, *, clip_obs: float = 5.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mu: torch.Tensor = self.actor_mu(self._actor_feat(actor_obs, clip_obs))
+        return mu, torch.exp(self.log_std).expand_as(mu)
+
+    def evaluate(
+        self,
+        actor_obs: torch.Tensor,
+        critic_obs: torch.Tensor,
+        actions: torch.Tensor,
+        *,
+        clip_obs: float = 5.0,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        feat: torch.Tensor = self._actor_feat(actor_obs, clip_obs)
+        mu: torch.Tensor = self.actor_mu(feat)
+        sigma: torch.Tensor = torch.exp(self.log_std).expand_as(mu)
+        aux_val_norm: torch.Tensor = self.actor_value(feat).squeeze(-1)
+        z: torch.Tensor = (actions - mu) / sigma
+        log_prob: torch.Tensor = (-0.5 * z * z - self.log_std - _HALF_LOG_2PI).sum(dim=-1)
+        entropy: torch.Tensor = (self.log_std + _HALF_LOG_2PI_E).sum().expand(mu.shape[0])
+        clipped_c: torch.Tensor = (
+            torch.clamp(critic_obs, -clip_obs, clip_obs) if clip_obs > 0.0 else critic_obs
+        )
+        normed_c: torch.Tensor = (
+            self.critic_rms.normalize(clipped_c, clip=clip_obs) if self.normalize_obs else clipped_c
+        )
+        val_norm: torch.Tensor = self.critic_mlp(normed_c).squeeze(-1)
+        return log_prob, entropy, val_norm, aux_val_norm, mu, sigma
+
+    def auxiliary_loss(
+        self, actor_obs: torch.Tensor, *, clip_obs: float = 5.0
+    ) -> torch.Tensor:
+        hist: torch.Tensor
+        priv: torch.Tensor
+        _, hist, priv = self._split(actor_obs, clip_obs)
+        z_mu: torch.Tensor = self.priv_encoder(priv)
+        z_phi: torch.Tensor = self.history_encoder(hist)
+        pull: torch.Tensor = (z_mu - z_phi.detach()).pow(2).sum(-1).mean()
+        imitate: torch.Tensor = (z_mu.detach() - z_phi).pow(2).sum(-1).mean()
+        return self.roa_lambda * pull + imitate
+
+
 # =============================================================================
 # 3. Rollout Storage, GAE & Cross-GPU Async Chunk Packing
 # =============================================================================
@@ -545,12 +716,24 @@ def compute_gae_from_tensors(
     num_envs: int = int(rewards.shape[1])
 
     if rewards.is_cuda and rewards.dtype == torch.float32 and rewards.is_contiguous():
-        # Ensure Warp is initialized when called standalone (e.g. unit tests).
-        wp.init()
+        # Ensure Warp is initialized once when called standalone (e.g. unit tests).
+        global _WARP_INITIALIZED
+        if not _WARP_INITIALIZED:
+            wp.init()
+            _WARP_INITIALIZED = True
         advantages: torch.Tensor = torch.empty_like(rewards)
         returns: torch.Tensor = torch.empty_like(rewards)
-        dones_uint8: torch.Tensor = dones.to(torch.uint8).contiguous()
-        time_outs_uint8: torch.Tensor = time_outs.to(torch.uint8).contiguous()
+        # Reinterpret bool masks as uint8 without copying (both are 1 byte per element).
+        dones_uint8: torch.Tensor = (
+            dones.contiguous().view(torch.uint8)
+            if dones.dtype == torch.bool
+            else dones.to(torch.uint8).contiguous()
+        )
+        time_outs_uint8: torch.Tensor = (
+            time_outs.contiguous().view(torch.uint8)
+            if time_outs.dtype == torch.bool
+            else time_outs.to(torch.uint8).contiguous()
+        )
         last_values_contig: torch.Tensor = last_values.to(torch.float32).contiguous()
         values_contig: torch.Tensor = values.to(torch.float32).contiguous()
         warp_stream: Any = wp.stream_from_torch(
@@ -898,6 +1081,7 @@ def ppo_update_step(
     # Accumulate scalar diagnostics on GPU and sync only once per mini-epoch / update
     # instead of calling `.item()` on every minibatch.
     actor_loss_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
+    adapt_loss_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
     critic_loss_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
     kl_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
     clip_frac_sum: torch.Tensor = torch.zeros((), device=device, dtype=torch.float32)
@@ -1015,9 +1199,13 @@ def ppo_update_step(
                 aux_term = 0.5 * float(cfg.critic_coef) * aux_c_loss
             else:
                 aux_term = torch.zeros((), device=device, dtype=policy_loss.dtype)
+            adapt_loss: torch.Tensor = model.auxiliary_loss(
+                mb_actor_obs, clip_obs=cfg.clip_obs
+            ).float()
             actor_loss: torch.Tensor = (
                 policy_loss
                 + aux_term
+                + adapt_loss
                 + float(cfg.bounds_loss_coef) * bounds_loss
                 - float(cfg.entropy_coef) * entropy_fp32.mean()
             )
@@ -1058,6 +1246,7 @@ def ppo_update_step(
                     ((ratio - 1.0).abs() > cfg.e_clip).to(torch.float32).mean()
                 )
                 actor_loss_sum.add_(actor_loss.detach())
+                adapt_loss_sum.add_(adapt_loss.detach())
                 critic_loss_sum.add_(critic_loss.detach())
                 kl_sum.add_(kl_tensor)
                 mini_ep_kl_sum.add_(kl_tensor)
@@ -1094,11 +1283,13 @@ def ppo_update_step(
             clip_frac_sum / denom,
             max_is_ratio,
             torch.exp(model.log_std.detach()).mean(),
+            adapt_loss_sum / denom,
         ]
     ).cpu()
     stats_list: list[float] = [float(v) for v in stats_vec.tolist()]
     return {
         "actor_loss": stats_list[0],
+        "adapt_loss": stats_list[6],
         "critic_loss": stats_list[1],
         "approx_kl": stats_list[2],
         "lr": float(actor_opt.param_groups[0]["lr"]),
@@ -1281,6 +1472,26 @@ def _build_env_and_model(
     seed: int,
 ) -> tuple[DirectEnv, AsymmetricActorCritic]:
     env: DirectEnv
+    if cfg.pairs:
+        if cfg.mode != "sync":
+            raise ValueError("Multi-pair ROA training supports --mode sync only")
+        os.environ["RAT_REST_POSE"] = cfg.rest_pose
+        multi: MultiPairEnv = MultiPairEnv(
+            cfg.pairs, num_envs=cfg.num_envs, device=device, seed=seed, hist_len=cfg.roa_hist_len
+        )
+        print(f"[DirectPPO] pairs={cfg.pairs} per_pair={multi.per_pair}", flush=True)
+        model_roa: RoaActorCritic = RoaActorCritic(
+            **multi.roa_layout,
+            latent_dim=cfg.roa_latent_dim,
+            critic_dim=multi.critic_dim,
+            action_dim=int(multi.single_action_space.shape[0]),
+            hidden_units=cfg.hidden_units,
+            activation=cfg.activation,
+            init_mode=cfg.init_mode,
+            normalize_obs=cfg.normalize_obs,
+            normalize_value=cfg.normalize_value,
+        ).to(device)
+        return multi, model_roa  # type: ignore[return-value]
     if cfg.task == "push_cube":
         env = make_push_cube_env(num_envs=cfg.num_envs, device=device, seed=seed)
     else:
@@ -1328,18 +1539,72 @@ def _save_checkpoint(
     model: AsymmetricActorCritic,
     actor_opt: torch.optim.Optimizer,
     critic_opt: torch.optim.Optimizer,
+    env: DirectEnv | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path: Path = out_dir / f"ckpt_ep_{epoch}.pt"
-    torch.save(
-        {
-            "epoch": epoch,
-            "model": model.state_dict(),
-            "actor_opt": actor_opt.state_dict(),
-            "critic_opt": critic_opt.state_dict(),
-        },
-        ckpt_path,
+    payload: dict[str, Any] = {
+        "epoch": epoch,
+        "model": model.state_dict(),
+        "actor_opt": actor_opt.state_dict(),
+        "critic_opt": critic_opt.state_dict(),
+    }
+    if isinstance(env, MultiPairEnv):
+        payload["env_state"] = [_env_state(sub) for sub in env.envs]
+        payload["pairs"] = env.pairs
+        payload["roa_layout"] = model.init_kwargs
+    elif env is not None:
+        payload["env_state"] = _env_state(env)
+    torch.save(payload, ckpt_path)
+
+
+def _env_state(env: DirectEnv) -> dict[str, Any]:
+    cycle: Any = getattr(env, "_swap_cycle", None)
+    return {
+        "curriculum_level": int(getattr(cycle, "curriculum_level", 0)),
+        "ema_phases": float(getattr(cycle, "ema_phases", 0.0)),
+        "init_rand_level": float(getattr(env, "_init_rand_level", 0.0)),
+        "baoding_adr_level": float(getattr(env, "_baoding_adr_level", 0.0)),
+    }
+
+
+def _restore_env_state(env: DirectEnv, env_state: dict[str, Any]) -> None:
+    cycle: Any = getattr(env, "_swap_cycle", None)
+    if cycle is not None:
+        cycle.curriculum_level = int(env_state["curriculum_level"])
+        cycle.ema_phases = float(env_state["ema_phases"])
+    if hasattr(env, "_init_rand_level"):
+        setattr(env, "_init_rand_level", float(env_state["init_rand_level"]))
+    if hasattr(env, "_baoding_adr_level"):
+        setattr(env, "_baoding_adr_level", float(env_state["baoding_adr_level"]))
+
+
+def _load_checkpoint(
+    ckpt_path: str,
+    model: AsymmetricActorCritic,
+    actor_opt: torch.optim.Optimizer,
+    critic_opt: torch.optim.Optimizer,
+    env: DirectEnv,
+    device: str | torch.device,
+) -> int:
+    """Restore model, optimizers, and optional curriculum/ADR state from ``ckpt_path``."""
+    ckpt: dict[str, Any] = torch.load(
+        ckpt_path, map_location=device, weights_only=False
     )
+    model.load_state_dict(ckpt["model"])
+    actor_opt.load_state_dict(ckpt["actor_opt"])
+    critic_opt.load_state_dict(ckpt["critic_opt"])
+    env_state: dict[str, Any] | list[dict[str, Any]] | None = ckpt.get("env_state")
+    if isinstance(env, MultiPairEnv):
+        if tuple(ckpt["pairs"]) != env.pairs:
+            raise ValueError(f"Checkpoint pairs {ckpt['pairs']} != {env.pairs}")
+        sub: DirectEnv
+        state: dict[str, Any]
+        for sub, state in zip(env.envs, env_state):
+            _restore_env_state(sub, state)
+    elif env_state is not None:
+        _restore_env_state(env, env_state)
+    return int(ckpt["epoch"])
 
 
 def _init_wandb(cfg: PPOConfig, *, total_envs: int) -> Any:
@@ -1438,6 +1703,18 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
     critic_opt: torch.optim.Adam
     actor_opt, critic_opt = _build_optimizers(model, cfg)
 
+    start_epoch: int = 1
+    if cfg.resume is not None:
+        resumed_epoch: int = _load_checkpoint(
+            cfg.resume, model, actor_opt, critic_opt, env, cfg.device
+        )
+        start_epoch = resumed_epoch + 1
+        print(
+            f"[sync resume] loaded {cfg.resume} (epoch={resumed_epoch}) "
+            f"-> starting at epoch {start_epoch}/{cfg.max_epochs}",
+            flush=True,
+        )
+
     buf: RolloutBuffer = RolloutBuffer(
         horizon=cfg.horizon_length,
         num_envs=cfg.num_envs,
@@ -1467,7 +1744,7 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
     use_cuda_events: bool = torch.device(cfg.device).type == "cuda"
 
     try:
-        for epoch in range(1, cfg.max_epochs + 1):
+        for epoch in range(start_epoch, cfg.max_epochs + 1):
             epoch_start_event: torch.cuda.Event | None = None
             rollout_end_event: torch.cuda.Event | None = None
             epoch_end_event: torch.cuda.Event | None = None
@@ -1482,6 +1759,11 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
             else:
                 cpu_epoch_start = time.perf_counter()
 
+            if isinstance(model, RoaActorCritic):
+                ramp: int = max(cfg.roa_lambda_end_epoch - cfg.roa_lambda_start_epoch, 1)
+                model.roa_lambda.fill_(
+                    min(max((epoch - cfg.roa_lambda_start_epoch) / ramp, 0.0), 1.0)
+                )
             obs = _collect_rollout(env, model, buf, tracker, obs, cfg)
             last_values: torch.Tensor = model.value(
                 obs["critic"], clip_obs=cfg.clip_obs
@@ -1517,7 +1799,7 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
                 cpu_roll_ms: float = (cpu_rollout_end - cpu_epoch_start) * 1000.0
                 cpu_upd_ms: float = (cpu_epoch_end - cpu_rollout_end) * 1000.0
                 cpu_tot_ms: float = (cpu_epoch_end - cpu_epoch_start) * 1000.0
-                if epoch > 2 or cfg.max_epochs <= 3:
+                if epoch >= start_epoch + 2 or cfg.max_epochs <= start_epoch + 2:
                     rollout_ms_acc += cpu_roll_ms
                     update_ms_acc += cpu_upd_ms
                     total_ms_acc += cpu_tot_ms
@@ -1526,7 +1808,7 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
             should_log: bool = (
                 epoch % cfg.log_interval == 0
                 or epoch == cfg.max_epochs
-                or epoch <= 3
+                or epoch < start_epoch + 3
             )
             if should_log and use_cuda_events and pending_events:
                 pending_events[-1][3].synchronize()
@@ -1541,7 +1823,10 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
                     win_roll += ep_roll_ms
                     win_upd += ep_upd_ms
                     win_tot += ep_tot_ms
-                    if logged_epoch > 2 or cfg.max_epochs <= 3:
+                    if (
+                        logged_epoch >= start_epoch + 2
+                        or cfg.max_epochs <= start_epoch + 2
+                    ):
                         rollout_ms_acc += ep_roll_ms
                         update_ms_acc += ep_upd_ms
                         total_ms_acc += ep_tot_ms
@@ -1588,6 +1873,18 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
                         f"fall={ep_stats['fall_rate']:.2f}"
                     )
                 )
+                if isinstance(env, MultiPairEnv):
+                    last_metrics.update(env.pair_metrics())
+                    last_metrics["roa_lambda"] = float(model.roa_lambda)
+                    metric_str += (
+                        f" lam={last_metrics['roa_lambda']:.2f}"
+                        f" adapt={upd_stats['adapt_loss']:.4f} | pairs "
+                        + " ".join(
+                            f"{p}:ph={last_metrics[f'pair/{p}/ema_phases']:.2f}"
+                            f"/cur={last_metrics[f'pair/{p}/curriculum_level']:.0f}"
+                            for p in env.pairs
+                        )
+                    )
                 print(
                     f"[sync ep {epoch:4d}/{cfg.max_epochs}] "
                     f"fps={fps:,.0f} (roll={roll_ms:.1f}ms upd={upd_ms:.1f}ms) "
@@ -1600,7 +1897,7 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
                 if wb_run is not None:
                     wb_run.log(last_metrics, step=epoch * steps_per_epoch)
             if cfg.save_interval > 0 and epoch % cfg.save_interval == 0:
-                _save_checkpoint(out_dir, epoch, model, actor_opt, critic_opt)
+                _save_checkpoint(out_dir, epoch, model, actor_opt, critic_opt, env=env)
     finally:
         env.close()
         writer.close()
@@ -2429,6 +2726,28 @@ def train_single_gpu_async(cfg: PPOConfig) -> dict[str, float]:
 
 def run_ppo(cfg: PPOConfig) -> dict[str, float]:
     """Dispatch training to ``sync``, ``ddp``, ``async``, or ``single_gpu_async`` mode."""
+    if cfg.task == "rotate_pair":
+        # Multi-pair envs share one env recipe (checked in MultiPairEnv); hash the first.
+        object_type: str
+        object_pair: tuple[str, str] | None
+        object_type, object_pair = (
+            parse_pair(cfg.pairs[0]) if cfg.pairs else (cfg.object_type, cfg.object_pair)
+        )
+        payload: dict[str, Any] = recipe_payload(
+            cfg,
+            make_rotate_pair_direct_cfg(
+                object_type=object_type,
+                object_pair=object_pair,
+                num_envs=cfg.num_envs,
+                play=False,
+                seed=cfg.seed,
+            ),
+        )
+        if cfg.resume is not None:
+            # Checkpoints live in <run>/<mode>/ckpt_ep_*.pt.
+            stamp_recipe(Path(cfg.resume).parents[1], payload, create=False)
+        digest: str = stamp_recipe(Path(cfg.out_dir), payload)
+        print(f"[DirectPPO] recipe={digest}", flush=True)
     if cfg.mode == "sync":
         return train_sync(cfg)
     if cfg.mode == "ddp":

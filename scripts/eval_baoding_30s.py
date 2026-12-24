@@ -1,7 +1,7 @@
 """Long-horizon (30 s) deterministic evaluation & drop-cause analyzer for Baoding.
 
-Evaluates one or more rl_games PPO checkpoints under strict final Baoding gates
-over a continuous 30 s (600-step) rollout with ``auto_reset=False``, capturing
+Evaluates one or more PPO or Dex-SuperMimic checkpoints under strict final Baoding gates
+over a continuous 30 s rollout with ``auto_reset=False``, capturing
 the exact terminal physics state at first drop (zero reset ambiguity), survival
 rates, steady-state RPM, action smoothness, and optional physics perturbation
 stress tests (mass / friction scaling).
@@ -26,7 +26,9 @@ import torch
 
 def _parse_args() -> argparse.Namespace:
     ap: argparse.ArgumentParser = argparse.ArgumentParser()
-    ap.add_argument("--checkpoints", nargs="+", required=True, help="One or more .pth files.")
+    ap.add_argument(
+        "--checkpoints", nargs="+", required=True, help="Checkpoints at the same control frequency."
+    )
     ap.add_argument(
         "--task",
         type=str,
@@ -38,8 +40,12 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--seed", type=int, default=123)
     ap.add_argument("--rest-pose", type=str, default="half_grip")
-    ap.add_argument("--mass-scale", type=float, default=1.0, help="Multiply ball mass for stress test.")
-    ap.add_argument("--friction-scale", type=float, default=1.0, help="Multiply geom friction for stress test.")
+    ap.add_argument(
+        "--mass-scale", type=float, default=1.0, help="Multiply ball mass for stress test."
+    )
+    ap.add_argument(
+        "--friction-scale", type=float, default=1.0, help="Multiply geom friction for stress test."
+    )
     ap.add_argument(
         "--push-accel-xy",
         type=float,
@@ -67,25 +73,72 @@ os.environ["RAT_REST_POSE"] = ARGS.rest_pose
 
 from mjlab.envs import ManagerBasedRlEnv  # noqa: E402
 from mjlab.tasks.registry import load_env_cfg  # noqa: E402
-import rotate_any_things  # noqa: E401, E402
+import rotate_any_things  # noqa: F401, E402
 import rotate_any_things.tasks.rotate_multi.mdp as rotate_mdp  # noqa: E402
 from rotate_any_things.tasks.rotate_multi.mdp.ball_pair import (  # noqa: E402
     quat_apply_wxyz,
 )
+from rotate_any_things.direct.multi_pair_env import history_frame  # noqa: E402
 from rotate_any_things.tasks.rotate_multi.mdp.workspace_box import (  # noqa: E402
     DEFAULTS as BAODING_BOX,
     evaluate_task_box,
 )
 
 
-def load_rl_games_policy(
+class RoaPolicy:
+    """Deployed multi-pair ROA actor: latent from the proprio history only (no descriptor)."""
+
+    def __init__(self, raw_ckpt: dict[str, Any], device: str) -> None:
+        from rotate_any_things.rl.ppo import RoaActorCritic
+
+        layout: dict[str, Any] = raw_ckpt["roa_layout"]
+        self.model: RoaActorCritic = RoaActorCritic(**layout)
+        self.model.load_state_dict(raw_ckpt["model"])
+        self.model.to(device).eval()
+        self.model.deploy = True
+        self.hist_len: int = layout["hist_len"]
+        self.priv_dim: int = layout["priv_dim"]
+        self.history: torch.Tensor | None = None
+        self.fresh: torch.Tensor | None = None
+
+    def reset(self, env_ids: torch.Tensor) -> None:
+        self.fresh[env_ids] = True
+
+    @torch.no_grad()
+    def __call__(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        actor_obs: torch.Tensor = obs["actor"].float()
+        frame: torch.Tensor = history_frame(actor_obs)
+        if self.history is None:
+            self.history = frame[:, None].repeat(1, self.hist_len, 1)
+            self.fresh = torch.zeros(actor_obs.shape[0], device=actor_obs.device, dtype=torch.bool)
+        self.history = torch.cat([self.history[:, 1:], frame[:, None]], dim=1)
+        self.history[self.fresh] = frame[self.fresh, None].expand(-1, self.hist_len, -1)
+        self.fresh[:] = False
+        full_obs: torch.Tensor = torch.cat(
+            [actor_obs, self.history.flatten(1), actor_obs.new_zeros(actor_obs.shape[0], self.priv_dim)],
+            dim=-1,
+        )
+        mu: torch.Tensor = self.model._actor_params(full_obs)[0]
+        return torch.clamp(mu, -1.0, 1.0)
+
+
+def load_policy(
     checkpoint_path: Path,
     device: str,
 ) -> Any:
-    """Load deterministic rl_games PPO actor (mean action + RunningMeanStd)."""
+    """Load the deterministic actor with its training-time normalization."""
     raw_ckpt: dict[str, Any] = torch.load(
         str(checkpoint_path), map_location="cpu", weights_only=False
     )
+    if "modules" in raw_ckpt:
+        from rotate_any_things.rl.supermimic import Actor
+
+        actor: Actor = Actor(187)
+        actor.load_state_dict(raw_ckpt["modules"]["actor"])
+        actor.to(device).eval()
+        return lambda obs: actor(obs["actor"])
+    if "roa_layout" in raw_ckpt:
+        return RoaPolicy(raw_ckpt, device)
     state_dict: dict[str, torch.Tensor] = raw_ckpt["model"]
     mean: torch.Tensor
     var: torch.Tensor
@@ -102,13 +155,9 @@ def load_rl_games_policy(
             if k.startswith("actor_mlp.") and k.endswith(".weight")
         )
         weights = [
-            state_dict[f"actor_mlp.{idx}.weight"].to(device).float()
-            for idx in layer_indices
+            state_dict[f"actor_mlp.{idx}.weight"].to(device).float() for idx in layer_indices
         ]
-        biases = [
-            state_dict[f"actor_mlp.{idx}.bias"].to(device).float()
-            for idx in layer_indices
-        ]
+        biases = [state_dict[f"actor_mlp.{idx}.bias"].to(device).float() for idx in layer_indices]
         mu_weight = state_dict["actor_mu.weight"].to(device).float()
         mu_bias = state_dict["actor_mu.bias"].to(device).float()
     else:
@@ -126,9 +175,7 @@ def load_rl_games_policy(
         mu_bias = state_dict["a2c_network.mu.bias"].to(device).float()
 
     def policy_fn(obs_in: dict[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
-        actor_obs: torch.Tensor = (
-            obs_in["actor"] if isinstance(obs_in, dict) else obs_in
-        )
+        actor_obs: torch.Tensor = obs_in["actor"] if isinstance(obs_in, dict) else obs_in
         clipped_obs: torch.Tensor = torch.clamp(actor_obs.float(), -5.0, 5.0)
         normed_obs: torch.Tensor = (clipped_obs - mean) / torch.sqrt(var + 1e-5)
         hidden: torch.Tensor = torch.clamp(normed_obs, -5.0, 5.0)
@@ -170,9 +217,9 @@ def evaluate_checkpoint(
     seed: int,
 ) -> dict[str, Any]:
     """Run one continuous deterministic rollout and aggregate survival & drop metrics."""
+    policy: Any = load_policy(ckpt_path, str(env.device))
     torch.manual_seed(seed)
     np.random.seed(seed)
-    policy: Any = load_rl_games_policy(ckpt_path, str(env.device))
     obs, _ = env.reset()
 
     b: int = env.num_envs
@@ -212,9 +259,9 @@ def evaluate_checkpoint(
             push_cooldown[ids] = torch.empty(len(ids), device=dev).uniform_(1.2, 2.8)
 
     def _tick_push(step_idx: int) -> None:
-        if not push_enabled or step_idx <= 8:
+        if not push_enabled or step_idx <= round(0.4 / env.step_dt):
             return
-        dt_s: float = 0.05
+        dt_s: float = env.step_dt
         push_rem[push_active] -= dt_s
         expired: torch.Tensor = push_active & (push_rem <= 0.0)
         if bool(expired.any()):
@@ -293,7 +340,7 @@ def evaluate_checkpoint(
     prev_ang: torch.Tensor = _pair_angle()
     cum_ang: torch.Tensor = torch.zeros(b, dtype=torch.float32, device=dev)
     raw_turns_10s: torch.Tensor = torch.zeros(b, dtype=torch.float32, device=dev)
-    step_10s: int = min(200, total_steps)
+    step_10s: int = min(round(10 / env.step_dt), total_steps)
 
     with torch.no_grad():
         for step in range(1, total_steps + 1):
@@ -354,31 +401,29 @@ def evaluate_checkpoint(
 
             if step == step_10s:
                 alive_at_10s = alive.clone()
-                phases_at_10s = torch.where(
-                    alive, cycle.phase_total.float(), phases_at_end
-                )
+                phases_at_10s = torch.where(alive, cycle.phase_total.float(), phases_at_end)
                 raw_turns_10s = cum_ang.abs() / (2.0 * float(np.pi))
             if step == total_steps:
-                phases_at_end = torch.where(
-                    alive, cycle.phase_total.float(), phases_at_end
-                )
+                phases_at_end = torch.where(alive, cycle.phase_total.float(), phases_at_end)
 
             if bool(done_bool.any()) and step < total_steps:
                 done_ids: torch.Tensor = done_bool.nonzero(as_tuple=False).squeeze(-1)
                 _clear_push(done_ids)
                 obs, _ = env.reset(env_ids=done_ids)
+                if isinstance(policy, RoaPolicy):
+                    policy.reset(done_ids)
                 prev_ang = _pair_angle()
 
     surv_steps: torch.Tensor = torch.where(
         first_drop_step > 0, first_drop_step, torch.full_like(first_drop_step, total_steps)
     )
-    surv_sec: np.ndarray = surv_steps.cpu().numpy().astype(np.float64) * 0.05
+    surv_sec: np.ndarray = surv_steps.cpu().numpy().astype(np.float64) * env.step_dt
     dropped_mask: np.ndarray = (first_drop_step > 0).cpu().numpy()
     n_dropped: int = int(dropped_mask.sum())
     surv_mask: np.ndarray = ~dropped_mask
     phases_end_np: np.ndarray = phases_at_end.cpu().numpy().astype(np.float64)
     phases_10s_np: np.ndarray = phases_at_10s.cpu().numpy().astype(np.float64)
-    total_sec: float = float(total_steps) * 0.05
+    total_sec: float = float(total_steps) * env.step_dt
 
     surv_rpm: float = (
         float((phases_end_np[surv_mask].mean() / 2.0) * (60.0 / total_sec))
@@ -390,8 +435,8 @@ def evaluate_checkpoint(
         if pre_drop_phase_idx
         else None
     )
-    raw_turns_end_np: np.ndarray = (
-        cum_ang.abs().cpu().numpy().astype(np.float64) / (2.0 * float(np.pi))
+    raw_turns_end_np: np.ndarray = cum_ang.abs().cpu().numpy().astype(np.float64) / (
+        2.0 * float(np.pi)
     )
     raw_turns_10s_np: np.ndarray = raw_turns_10s.cpu().numpy().astype(np.float64)
     raw_surv_rpm: float = (
@@ -401,16 +446,21 @@ def evaluate_checkpoint(
     )
     result: dict[str, Any] = {
         "checkpoint": str(ckpt_path),
+        "control_hz": round(1 / env.step_dt),
         "num_envs": b,
         "horizon_s": total_sec,
         "survival_10s": float(alive_at_10s.float().mean().item()),
         "survival_end": float(alive.float().mean().item()),
         "mean_survival_s": float(surv_sec.mean()),
         "drop_time_median_s": float(np.median(surv_sec[dropped_mask])) if n_dropped > 0 else None,
-        "drop_time_p10_s": float(np.percentile(surv_sec[dropped_mask], 10)) if n_dropped > 0 else None,
+        "drop_time_p10_s": float(np.percentile(surv_sec[dropped_mask], 10))
+        if n_dropped > 0
+        else None,
         "phases_10s_mean": float(phases_10s_np.mean()),
         "phases_end_mean": float(phases_end_np.mean()),
-        "phases_end_survivors": float(phases_end_np[surv_mask].mean()) if int(surv_mask.sum()) > 0 else 0.0,
+        "phases_end_survivors": float(phases_end_np[surv_mask].mean())
+        if int(surv_mask.sum()) > 0
+        else 0.0,
         "survivor_rpm": surv_rpm,
         "raw_turns_10s_mean": float(raw_turns_10s_np.mean()),
         "raw_turns_end_mean": float(raw_turns_end_np.mean()),
@@ -424,7 +474,9 @@ def evaluate_checkpoint(
         "alive_behind_lf_max_mm": behind_lf_max * 1e3,
         "action_rate_l2": act_rate_sum / max(1, act_rate_cnt),
         "joint_vel_rms": jvel_rms_sum / max(1, jvel_rms_cnt),
-        "drop_center_finger_mm": float(np.mean(pre_drop_center_finger) * 1e3) if pre_drop_center_finger else None,
+        "drop_center_finger_mm": float(np.mean(pre_drop_center_finger) * 1e3)
+        if pre_drop_center_finger
+        else None,
         "drop_palm_drift_rad": float(np.mean(pre_drop_palm_drift)) if pre_drop_palm_drift else None,
         "drop_axis_tilt": float(np.mean(pre_drop_axis_tilt)) if pre_drop_axis_tilt else None,
     }
@@ -433,6 +485,14 @@ def evaluate_checkpoint(
 
 def main() -> None:
     env_cfg: Any = load_env_cfg(ARGS.task, play=True)
+    rates: set[int] = set()
+    path: str
+    for path in ARGS.checkpoints:
+        checkpoint: dict[str, Any] = torch.load(path, map_location="meta", weights_only=False)
+        rates.add(checkpoint["config"]["control_hz"] if "modules" in checkpoint else 20)
+    if len(rates) != 1:
+        raise ValueError("Evaluate 20 Hz and 50 Hz checkpoints in separate runs")
+    env_cfg.decimation = round(1 / (rates.pop() * env_cfg.sim.mujoco.timestep))
     env_cfg.scene.num_envs = int(ARGS.num_envs)
     env_cfg.episode_length_s = float(ARGS.seconds)
     env_cfg.auto_reset = False
@@ -451,7 +511,7 @@ def main() -> None:
         if hasattr(act_term, "set_delay_range"):
             act_term.set_delay_range(delay_substeps, delay_substeps, resample=True)
 
-    total_steps: int = int(round(ARGS.seconds / 0.05))
+    total_steps: int = int(round(ARGS.seconds / env.step_dt))
     reports: list[dict[str, Any]] = []
     for ckpt_str in ARGS.checkpoints:
         ckpt_path: Path = Path(ckpt_str)
