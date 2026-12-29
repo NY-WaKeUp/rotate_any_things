@@ -57,6 +57,19 @@ RUN_FIELDS: frozenset[str] = frozenset(
         "compile_policy_dynamic",
     }
 )
+# Trainer-side CLI forwarders/resume overrides: excluded from ``trainer`` only so
+# effective ADR schedule values remain hashed inside ``env`` (preserving legacy hashes).
+TRAINER_OVERRIDE_FIELDS: frozenset[str] = frozenset(
+    {
+        "adr_advance_phases",
+        "adr_retreat_phases",
+        "adr_min_gate_level",
+        "adr_update_interval_steps",
+        "resume_curriculum_level",
+        "resume_init_rand_level",
+        "resume_adr_level",
+    }
+)
 # Environment variables read by the env outside its config object.
 RECIPE_ENV_VARS: tuple[str, ...] = ("RAT_BALL_CENTER_Z",)
 RECIPE_FILE: str = "recipe.json"
@@ -78,10 +91,11 @@ def serialize(value: Any) -> Any:
 
 def recipe_payload(trainer_cfg: Any, env_cfg: Any) -> dict[str, Any]:
     excluded: frozenset[str] = OBJECT_FIELDS | RUN_FIELDS
+    excluded_trainer: frozenset[str] = excluded | TRAINER_OVERRIDE_FIELDS
     trainer: dict[str, Any] = serialize(trainer_cfg)
     env: dict[str, Any] = serialize(env_cfg)
     return {
-        "trainer": {k: v for k, v in trainer.items() if k not in excluded},
+        "trainer": {k: v for k, v in trainer.items() if k not in excluded_trainer},
         "env": {k: v for k, v in env.items() if k not in excluded},
         "environ": {k: os.environ.get(k) for k in RECIPE_ENV_VARS},
     }

@@ -1474,30 +1474,38 @@ def _build_model_from_cfg(
     ).to(device)
 
 
-def _apply_adr_overrides(envs: list[Any], cfg: PPOConfig) -> None:
-    """Apply optional uniform ADR schedule overrides to every env instance."""
+def _apply_adr_overrides_to_cfgs(cfgs: list[Any], cfg: PPOConfig) -> dict[str, Any]:
+    """Apply optional uniform ADR schedule overrides onto env config objects."""
     adr_overrides: dict[str, Any] = {}
-    env_inst: Any
+    env_cfg: Any
     if cfg.adr_advance_phases is not None:
         val_adv: float = float(cfg.adr_advance_phases)
-        for env_inst in envs:
-            env_inst.cfg.adr_advance_phases = val_adv
+        for env_cfg in cfgs:
+            env_cfg.adr_advance_phases = val_adv
         adr_overrides["adr_advance_phases"] = val_adv
     if cfg.adr_retreat_phases is not None:
         val_ret: float = float(cfg.adr_retreat_phases)
-        for env_inst in envs:
-            env_inst.cfg.adr_retreat_phases = val_ret
+        for env_cfg in cfgs:
+            env_cfg.adr_retreat_phases = val_ret
         adr_overrides["adr_retreat_phases"] = val_ret
     if cfg.adr_min_gate_level is not None:
         val_gate: int = int(cfg.adr_min_gate_level)
-        for env_inst in envs:
-            env_inst.cfg.adr_min_gate_level = val_gate
+        for env_cfg in cfgs:
+            env_cfg.adr_min_gate_level = val_gate
         adr_overrides["adr_min_gate_level"] = val_gate
     if cfg.adr_update_interval_steps is not None:
         val_int: int = int(cfg.adr_update_interval_steps)
-        for env_inst in envs:
-            env_inst.cfg.adr_update_interval_steps = val_int
+        for env_cfg in cfgs:
+            env_cfg.adr_update_interval_steps = val_int
         adr_overrides["adr_update_interval_steps"] = val_int
+    return adr_overrides
+
+
+def _apply_adr_overrides(envs: list[Any], cfg: PPOConfig) -> None:
+    """Apply optional uniform ADR schedule overrides to every env instance."""
+    adr_overrides: dict[str, Any] = _apply_adr_overrides_to_cfgs(
+        [e.cfg for e in envs], cfg
+    )
     if adr_overrides:
         print(f"[DirectPPO] ADR override: {adr_overrides}", flush=True)
 
@@ -2787,16 +2795,15 @@ def run_ppo(cfg: PPOConfig) -> dict[str, float]:
         object_type, object_pair = (
             parse_pair(cfg.pairs[0]) if cfg.pairs else (cfg.object_type, cfg.object_pair)
         )
-        payload: dict[str, Any] = recipe_payload(
-            cfg,
-            make_rotate_pair_direct_cfg(
-                object_type=object_type,
-                object_pair=object_pair,
-                num_envs=cfg.num_envs,
-                play=False,
-                seed=cfg.seed,
-            ),
+        direct_env_cfg: Any = make_rotate_pair_direct_cfg(
+            object_type=object_type,
+            object_pair=object_pair,
+            num_envs=cfg.num_envs,
+            play=False,
+            seed=cfg.seed,
         )
+        _apply_adr_overrides_to_cfgs([direct_env_cfg], cfg)
+        payload: dict[str, Any] = recipe_payload(cfg, direct_env_cfg)
         if cfg.resume is not None:
             # Checkpoints live in <run>/<mode>/ckpt_ep_*.pt.
             stamp_recipe(Path(cfg.resume).parents[1], payload, create=False)

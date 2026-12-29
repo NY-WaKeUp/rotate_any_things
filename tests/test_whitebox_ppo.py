@@ -58,7 +58,7 @@ def test_asymmetric_actor_critic_and_payload() -> None:
 
     payload: dict[str, torch.Tensor] = src.export_actor_payload()
     dst.load_actor_payload(payload)
-    act2: torch.Tensor
+    mu2: torch.Tensor
     _, _, mu2, _ = dst.act_only(actor_obs, deterministic=True)
     assert torch.allclose(mu, mu2, atol=1e-6)
 
