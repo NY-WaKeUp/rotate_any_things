@@ -161,6 +161,15 @@ class PPOConfig:
     log_interval: int = 10
     save_interval: int = 500
     resume: str | None = None
+    # Optional per-run ADR schedule overrides (rotate_pair DirectEnv).
+    adr_advance_phases: float | None = None
+    adr_retreat_phases: float | None = None
+    adr_min_gate_level: int | None = None
+    adr_update_interval_steps: int | None = None
+    # Optional explicit curriculum/ADR overrides when resuming older checkpoints.
+    resume_curriculum_level: int | None = None
+    resume_init_rand_level: float | None = None
+    resume_adr_level: float | None = None
     out_dir: str = "runs/direct_ppo"
     wandb: bool = False
     wandb_project: str = "rotate_any_things"
@@ -1465,6 +1474,34 @@ def _build_model_from_cfg(
     ).to(device)
 
 
+def _apply_adr_overrides(envs: list[Any], cfg: PPOConfig) -> None:
+    """Apply optional uniform ADR schedule overrides to every env instance."""
+    adr_overrides: dict[str, Any] = {}
+    env_inst: Any
+    if cfg.adr_advance_phases is not None:
+        val_adv: float = float(cfg.adr_advance_phases)
+        for env_inst in envs:
+            env_inst.cfg.adr_advance_phases = val_adv
+        adr_overrides["adr_advance_phases"] = val_adv
+    if cfg.adr_retreat_phases is not None:
+        val_ret: float = float(cfg.adr_retreat_phases)
+        for env_inst in envs:
+            env_inst.cfg.adr_retreat_phases = val_ret
+        adr_overrides["adr_retreat_phases"] = val_ret
+    if cfg.adr_min_gate_level is not None:
+        val_gate: int = int(cfg.adr_min_gate_level)
+        for env_inst in envs:
+            env_inst.cfg.adr_min_gate_level = val_gate
+        adr_overrides["adr_min_gate_level"] = val_gate
+    if cfg.adr_update_interval_steps is not None:
+        val_int: int = int(cfg.adr_update_interval_steps)
+        for env_inst in envs:
+            env_inst.cfg.adr_update_interval_steps = val_int
+        adr_overrides["adr_update_interval_steps"] = val_int
+    if adr_overrides:
+        print(f"[DirectPPO] ADR override: {adr_overrides}", flush=True)
+
+
 def _build_env_and_model(
     cfg: PPOConfig,
     *,
@@ -1479,6 +1516,7 @@ def _build_env_and_model(
         multi: MultiPairEnv = MultiPairEnv(
             cfg.pairs, num_envs=cfg.num_envs, device=device, seed=seed, hist_len=cfg.roa_hist_len
         )
+        _apply_adr_overrides(multi.envs, cfg)
         print(f"[DirectPPO] pairs={cfg.pairs} per_pair={multi.per_pair}", flush=True)
         model_roa: RoaActorCritic = RoaActorCritic(
             **multi.roa_layout,
@@ -1509,6 +1547,7 @@ def _build_env_and_model(
             seed=seed,
             play=False,
         )
+        _apply_adr_overrides([env], cfg)
     actor_dim: int = int(env.single_observation_space.spaces["actor"].shape[0])
     critic_dim: int = int(env.single_observation_space.spaces["critic"].shape[0])
     action_dim: int = int(env.single_action_space.shape[0])
@@ -1708,9 +1747,24 @@ def train_sync(cfg: PPOConfig) -> dict[str, float]:
         resumed_epoch: int = _load_checkpoint(
             cfg.resume, model, actor_opt, critic_opt, env, cfg.device
         )
+        cycle: Any = getattr(env, "_swap_cycle", None)
+        if cfg.resume_curriculum_level is not None and cycle is not None:
+            cycle.curriculum_level = int(cfg.resume_curriculum_level)
+        if cfg.resume_init_rand_level is not None and hasattr(env, "_init_rand_level"):
+            setattr(env, "_init_rand_level", float(cfg.resume_init_rand_level))
+        if cfg.resume_adr_level is not None and hasattr(env, "_baoding_adr_level"):
+            setattr(env, "_baoding_adr_level", float(cfg.resume_adr_level))
+        restored_cur: int = int(getattr(cycle, "curriculum_level", 0))
+        restored_init: float = float(getattr(env, "_init_rand_level", 0.0))
+        restored_adr: float = float(getattr(env, "_baoding_adr_level", 0.0))
+        if hasattr(env, "set_delay_range"):
+            max_delay_sub: int = int(max(0, getattr(env, "_max_delay_substeps", 0)))
+            hi_delay_sub: int = int(round(max_delay_sub * restored_adr))
+            env.set_delay_range(0, hi_delay_sub, resample=False)
         start_epoch = resumed_epoch + 1
         print(
-            f"[sync resume] loaded {cfg.resume} (epoch={resumed_epoch}) "
+            f"[sync resume] loaded {cfg.resume} (epoch={resumed_epoch}, "
+            f"cur={restored_cur}, init={restored_init:.2f}, adr={restored_adr:.2f}) "
             f"-> starting at epoch {start_epoch}/{cfg.max_epochs}",
             flush=True,
         )
