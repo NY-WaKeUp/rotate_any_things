@@ -6,15 +6,34 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/NY-WaKeUp/rotate_any_things/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-基于 **[mjlab](https://github.com/mujocolab/mjlab)**（MuJoCo Warp）与 **`rl_games` PPO** 的 Shadow Hand 任意双物体手内连续旋转强化学习框架。
+让仿真中的 Shadow Hand 在掌内连续交换两个物体的位置。每绕掌面法线交换 180° 计一次，角度在手掌坐标系下测量。项目基于 [mjlab](https://github.com/mujocolab/mjlab)、MuJoCo Warp 和 PPO。
 
-用同一套周期奖励与课程框架，驱动灵巧手在掌内连续旋转双球、几何体、日常物体及异构物体对（如 `cylinder + cube`），支持满 `SO(3)` 初始朝向与 8 组物理域随机化（ADR）。
+## 一个策略，六组训练过的物体
+
+[观看共享策略演示（X，29.5 秒）](https://x.com/yu_ning_philip/status/2138989713906426355) · [观看早期独立策略演示（X，22 秒）](https://x.com/yu_ning_philip/status/2138987295336476952)
+
+第一轮实验用相同的奖励、课程和预算，为每组物体分别训练策略。第二轮用正则化在线适应（ROA）联合训练**一个共享策略**。评测时，策略根据近期关节位置、物体位姿和动作推断适应向量，无需显式输入物体尺寸和质量。
+
+| 物体对 | 30 秒平均交换次数 | 完整持续 30 秒的试验 |
+| --- | ---: | ---: |
+| 保定球 | 29.95 | 128 / 128 |
+| 草莓 | 15.17 | 112 / 128 |
+| 圆柱＋立方体 | 8.12 | 101 / 128 |
+| 立方体 | 6.40 | 74 / 128 |
+| 梨 | 5.51 | 107 / 128 |
+| 橡皮鸭 | 1.41 | 60 / 128 |
+
+六组评测使用同一次训练（种子 42）第 48,000 轮的最终权重。每组 128 次试验，平均交换次数包含提前终止的试验。六组物体均参与过训练，尚未验证未见物体泛化或真机表现。
+
+共享策略视频按原速播放精选片段。每组录制 32 条 8 秒仿真轨迹，按环境编号选取第一条持续满 8 秒且至少完成一次交换的轨迹。表格数据来自单独进行的 30 秒评测。
+
+[训练环境](src/rotate_any_things/direct/multi_pair_env.py) · [策略实现](src/rotate_any_things/rl/ppo.py) · [评测脚本](scripts/eval_baoding_30s.py)
 
 ---
 
 ## 效果展示
 
-### 已攻克双物体策略（统一 Side + Top 双视角，15 秒连续旋转）
+### 分别训练的独立策略（侧视与俯视，15 秒）
 
 | Baoding（15 秒完成 15 次交换） | StrawberryPair（15 秒完成 11 次交换） |
 | :---: | :---: |
@@ -29,11 +48,13 @@
 | <img src="docs/demos/cubepair.gif" width="400" alt="CubePair Side+Top demo"> | <img src="docs/demos/duckpair.gif" width="400" alt="DuckPair Side+Top demo"> |
 
 > [!NOTE]
-> 全部演示使用与下方基准表相同的 8k-epoch 模型（每个物体取 3 seed 中 30 秒评测最优的 checkpoint），以同一套 Side + Top 双视角 MuJoCo EGL 相机录制（`scripts/render_demo_dual.py`，满 `SO(3)` 初始朝向，关闭课程）。每个物体固定渲染 5 个随机种子（`0/1/7/10/42`），展示其中交换次数最多的一次。1 次交换 = 两物体绕掌面法线互换位置，即转 180°。定量结果以下方基准表为准。
+> 这六张 GIF 使用下方基准表中的独立策略。每组在三个训练种子中选取 30 秒严格评测表现最好的模型，通过 `scripts/render_demo_dual.py` 渲染，使用完整 `SO(3)` 初始朝向，关闭课程。每组用五个固定种子（`0/1/7/10/42`）分别回放，展示交换次数最多的一次。
 
 ---
 
 ## 基准结果（统一配方与统一预算）
+
+下表对应每组物体分别训练的 `rl_games` PPO 策略。训练实现、种子数量和模型选取方式与上方共享策略实验不同，两表的成绩差异不能单独归因于 ROA。
 
 以下物体对均采用**完全相同的配方与训练预算**（`num_envs=8192`、`minibatch_size=16384`、`max_epochs=8000`、3 个随机种子 `42/43/44`），并在 30 秒确定性严格评测下测得（`scripts/eval_baoding_30s.py --num-envs 128 --seconds 30.0`，关闭课程，全部 `0 NaN`）。每个 seed 取其最后 4 个保存的 checkpoint 中最优者。
 
@@ -200,7 +221,7 @@ uv run python tests/test_nan_stability.py
 
 ## Roadmap
 
-- **下一步**：提升细长与尖角几何体（`CylinderPair`、`BottlePair`、`PyramidPair`）的多种子稳定性、多物体统一通用策略以及 Sim-to-Real 迁移。
+- 测试共享策略在未见物体对上的表现和跨训练种子的稳定性。提升 `CylinderPair`、`BottlePair`、`PyramidPair` 的稳定性，验证仿真到真机的迁移。
 
 ---
 

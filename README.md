@@ -6,15 +6,34 @@ English | [中文](README_zh.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/NY-WaKeUp/rotate_any_things/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
-Arbitrary dual-object dexterous in-hand rotation with Shadow Hand in **[mjlab](https://github.com/mujocolab/mjlab)** (MuJoCo Warp) and **`rl_games` PPO**.
+A simulated Shadow Hand repeatedly trades the positions of two objects in its palm. One **swap** is a 180° exchange measured in the palm frame. The project uses [mjlab](https://github.com/mujocolab/mjlab), MuJoCo Warp and PPO.
 
-Train a single policy formulation to continuously rotate pairs of spheres, geometric primitives, everyday objects, and heterogeneous pairs (such as `cylinder + cube`) inside the palm under full `SO(3)` initial orientations and 8-group physical domain randomization.
+## One policy, six trained pairs
+
+[Watch the shared policy on X (29.5 s)](https://x.com/yu_ning_philip/status/2138989713906426355) · [Watch the earlier separate policies (22 s)](https://x.com/yu_ning_philip/status/2138987295336476952)
+
+We first trained a separate policy for each pair using the same reward, curriculum and budget. We then trained **one shared policy** on all six pairs using Regularized Online Adaptation (ROA). At evaluation time it infers an adaptation vector from recent joint positions, object poses and actions. It receives no explicit object dimensions or masses.
+
+| Object pair | Mean swaps in 30 s | Trials lasting 30 s |
+| --- | ---: | ---: |
+| Baoding balls | 29.95 | 128 / 128 |
+| Strawberries | 15.17 | 112 / 128 |
+| Cylinder + cube | 8.12 | 101 / 128 |
+| Cubes | 6.40 | 74 / 128 |
+| Pears | 5.51 | 107 / 128 |
+| Rubber ducks | 1.41 | 60 / 128 |
+
+All six rows use the final checkpoint at epoch 48,000 from a single training run (seed 42). We averaged swaps over all 128 trials per pair, including those that ended early. The policy trained on every pair shown here. Performance on unseen objects and physical hardware remains untested.
+
+The shared-policy video shows selected clips at normal speed. For each pair we recorded 32 eight-second simulations and chose the first by environment index that lasted eight seconds and completed at least one swap. The table uses a separate 30-second evaluation.
+
+[Training environments](src/rotate_any_things/direct/multi_pair_env.py) · [Policy](src/rotate_any_things/rl/ppo.py) · [Evaluation](scripts/eval_baoding_30s.py)
 
 ---
 
 ## Demos
 
-### Conquered Dual-Object Policies (Uniform Side + Top View, 15 s Continuous Rollout)
+### Separately trained policies (15 s, side and top views)
 
 | Baoding (15 swaps in 15 s) | StrawberryPair (11 swaps in 15 s) |
 | :---: | :---: |
@@ -29,11 +48,13 @@ Train a single policy formulation to continuously rotate pairs of spheres, geome
 | <img src="docs/demos/cubepair.gif" width="400" alt="CubePair Side+Top demo"> | <img src="docs/demos/duckpair.gif" width="400" alt="DuckPair Side+Top demo"> |
 
 > [!NOTE]
-> All demos use the same 8k-epoch policies as the benchmark below (per object, the checkpoint with the best strict 30 s eval across 3 seeds), rendered with the identical Side + Top MuJoCo EGL camera (`scripts/render_demo_dual.py`, full `SO(3)` initial orientation, curriculum off). Each object is rendered with 5 fixed seeds (`0/1/7/10/42`) and the rollout with the most swaps is shown. One swap means the two objects exchange positions, a 180° rotation about the palm normal. The benchmark table is the quantitative reference.
+> These GIFs use the separate policies from the benchmark below. For each pair we chose the checkpoint with the best strict 30 s evaluation across three training seeds. We rendered five rollouts (seeds `0/1/7/10/42`) with `scripts/render_demo_dual.py`, full `SO(3)` initial orientation and curriculum off, and show the one with the most swaps.
 
 ---
 
 ## Benchmark (Uniform Recipe & Budget)
+
+The table below reports separately trained `rl_games` PPO policies. The training implementation, seed count and checkpoint selection differ from the shared-policy experiment above, so these results do not isolate the effect of ROA.
 
 All pairs below are trained with the **exact same recipe and budget** (`num_envs=8192`, `minibatch_size=16384`, `max_epochs=8000`, 3 seeds: `42/43/44`) and evaluated under deterministic 30 s strict rollouts (`scripts/eval_baoding_30s.py --num-envs 128 --seconds 30.0`, `use_curriculum=False`, `0 NaN` across all runs). Each seed reports the best of its last 4 saved checkpoints.
 
@@ -200,7 +221,7 @@ uv run python tests/test_nan_stability.py
 
 ## Roadmap
 
-- **Next**: Multi-seed stability for high-aspect-ratio and sharp-edged geometries (`CylinderPair`, `BottlePair`, `PyramidPair`), multi-object generalist policy, and sim-to-real transfer.
+- Evaluate the shared policy on unseen pairs and across training seeds. Improve stability on `CylinderPair`, `BottlePair` and `PyramidPair`, and test transfer to hardware.
 
 ---
 
